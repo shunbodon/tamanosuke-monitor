@@ -1,0 +1,5 @@
+.env
+recordings/
+*.mp4
+__pycache__/
+.venv/

@@ -1,0 +1,13 @@
+[Unit]
+Description=tamanosuke legacy stream6
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=shunbo
+WorkingDirectory=/home/shunbo
+ExecStart=/usr/bin/python3 /home/shunbo/stream6_mono.py
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

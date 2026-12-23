@@ -1,0 +1,14 @@
+[Unit]
+Description=tamanosuke MediaMTX
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=shunbo
+WorkingDirectory=/home/shunbo/tamanosuke-monitor
+ExecStart=/usr/local/bin/mediamtx /home/shunbo/tamanosuke-monitor/mediamtx.yml
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

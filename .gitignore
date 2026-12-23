@@ -3,3 +3,6 @@ recordings/
 *.mp4
 __pycache__/
 .venv/
+cam/
+auto.crt
+auto.key

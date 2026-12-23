@@ -1,0 +1,15 @@
+logLevel: info
+
+paths:
+  cam:
+    source: rpiCamera
+    rpiCameraWidth: 1280
+    rpiCameraHeight: 720
+    rpiCameraFPS: 30
+    rpiCameraCodec: softwareH264
+    rpiCameraBitrate: 2000000
+    record: yes
+    recordPath: /home/shunbo/tamanosuke-monitor/%path/%Y-%m-%d_%H-%M-%S
+    recordFormat: fmp4
+    recordSegmentDuration: 10m
+    recordDeleteAfter: 36h

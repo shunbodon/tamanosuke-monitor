@@ -1,0 +1,32 @@
+{
+  "rtsp_url": "rtsp://localhost:8554/cam",
+  "processing_width": 640,
+  "sample_fps": 5,
+  "zones": {
+    "whole": [0.0, 0.0, 1.0, 1.0],
+    "wheel": [0.1, 0.1, 0.3, 0.4],
+    "house_entrance": [0.6, 0.5, 0.2, 0.3],
+    "water": [0.75, 0.1, 0.15, 0.25]
+  },
+  "thresholds": {
+    "min_area": 300,
+    "max_area": 50000,
+    "aspect_min": 0.2,
+    "aspect_max": 5.0,
+    "min_movement": 5.0,
+    "confirm_frames": 3,
+    "brightness_change": 40.0
+  },
+  "db_path": "events.db",
+  "thumbnail_dir": "thumbnails",
+  "record_dir": "~/tamanosuke-monitor/cam",
+  "clip": {
+    "pre_seconds": 10,
+    "post_seconds": 10
+  },
+  "line": {
+    "window_minutes": 15,
+    "min_detections": 2,
+    "cooldown_minutes": 60
+  }
+}

@@ -28,6 +28,8 @@ READ_FAILURE_WARN_INTERVAL = 10
 READ_FAILURE_RETRY_SLEEP = 0.1
 RECONNECT_DELAY_SECONDS = 5
 MAX_RECONNECT_ATTEMPTS = 5
+# 生存確認ログの出力間隔(秒)。処理フレーム数を定期出力する。
+STATS_INTERVAL_SECONDS = 30
 
 
 def load_config(path):
@@ -169,6 +171,9 @@ def open_capture(rtsp_url, fatal=True):
         if fatal:
             sys.exit(1)
         return None
+    # 受信バッファに古いフレームを溜めない(30fps配信を5fps処理すると
+    # 遅延・破損が累積するため)。未対応バックエンドでは無視される。
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
 
 
@@ -281,8 +286,15 @@ def run(config):
             event["zone"], event["score"], event["started_at"]))
 
     try:
+        # 読み取りと処理の分離: フレームは常時読み捨てて最新だけ保持し、
+        # 処理間隔(1/sample_fps)が来たときの最新フレームだけ処理する。
+        # 以前の「処理→sleep」方式は受信バッファに古いフレームを溜めて
+        # 破損・遅延を累積させるため、成功時はsleepを挟まず読み続ける。
+        next_process_time = 0.0
+        last_stats_time = time.monotonic()
+        processed_frames = 0
+        stats_window_frames = 0
         while True:
-            loop_start = time.monotonic()
             ok, frame = cap.read()
             if not ok or frame is None:
                 read_failures += 1
@@ -303,10 +315,15 @@ def run(config):
                     read_failures = 0
                     prev_gray = None
                     prev_centroid = None
+                    next_process_time = 0.0
                     continue
                 time.sleep(READ_FAILURE_RETRY_SLEEP)
                 continue
             read_failures = 0
+            now_mono = time.monotonic()
+            if now_mono < next_process_time:
+                continue  # 処理間隔前は読み捨て
+            next_process_time = now_mono + interval
             frame = cv2.resize(
                 frame, (config["processing_width"],
                         int(frame.shape[0] * config["processing_width"]
@@ -342,8 +359,17 @@ def run(config):
                 consecutive = 0
                 prev_centroid = None
 
-            elapsed = time.monotonic() - loop_start
-            time.sleep(max(0.0, interval - elapsed))
+            processed_frames += 1
+            stats_window_frames += 1
+            stats_elapsed = now_mono - last_stats_time
+            if stats_elapsed >= STATS_INTERVAL_SECONDS:
+                print("info: alive, processed {} frames in {:.1f}s"
+                      " ({:.2f} fps, total {})".format(
+                          stats_window_frames, stats_elapsed,
+                          stats_window_frames / stats_elapsed,
+                          processed_frames))
+                last_stats_time = now_mono
+                stats_window_frames = 0
     except KeyboardInterrupt:
         pass
     finally:

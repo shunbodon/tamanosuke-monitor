@@ -21,6 +21,14 @@ import numpy as np
 
 LINE_BROADCAST_URL = "https://api.line.me/v2/bot/message/broadcast"
 
+# RTSP参加直後はキーフレーム前の不完全フレームでデコードエラーが起きるのが
+# 通常のため、読み取り失敗は即終了せず一定回数まで読み飛ばす。
+MAX_CONSECUTIVE_READ_FAILURES = 50
+READ_FAILURE_WARN_INTERVAL = 10
+READ_FAILURE_RETRY_SLEEP = 0.1
+RECONNECT_DELAY_SECONDS = 5
+MAX_RECONNECT_ATTEMPTS = 5
+
 
 def load_config(path):
     with open(path, encoding="utf-8") as f:
@@ -149,12 +157,32 @@ def extract_clip(record_dir, start, end, output_path, pre_seconds=10, post_secon
     return output_path
 
 
-def open_capture(rtsp_url):
+def open_capture(rtsp_url, fatal=True):
+    # RTSPはTCP転送を優先する(UDPだとパケットロスで破損マクロブロックが出やすい)。
+    # OpenCV/FFmpegの作法に沿い、既に設定されていればそちらを尊重する。
+    os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
     cap = cv2.VideoCapture(rtsp_url)
     if not cap.isOpened():
-        print("error: cannot open RTSP stream: {}".format(rtsp_url), file=sys.stderr)
-        sys.exit(1)
+        # URLには認証情報が含まれる場合があるため出力しない。
+        print("error: cannot open RTSP stream", file=sys.stderr)
+        cap.release()
+        if fatal:
+            sys.exit(1)
+        return None
     return cap
+
+
+def reconnect_capture(rtsp_url):
+    """キャプチャの再接続を試みる。成功したらVideoCapture、失敗したらNone。"""
+    for attempt in range(1, MAX_RECONNECT_ATTEMPTS + 1):
+        print("warning: reconnecting RTSP... (attempt {}/{})".format(
+            attempt, MAX_RECONNECT_ATTEMPTS), file=sys.stderr)
+        time.sleep(RECONNECT_DELAY_SECONDS)
+        cap = open_capture(rtsp_url, fatal=False)
+        if cap is not None:
+            print("info: reconnected to RTSP stream")
+            return cap
+    return None
 
 
 def process_frame(frame, back_sub, prev_gray, prev_centroid, config, width, height):
@@ -212,6 +240,7 @@ def save_thumbnail(frame, thumbnail_dir, started_at):
 def run(config):
     conn = init_db(config["db_path"])
     cap = open_capture(config["rtsp_url"])
+    print("info: connected to RTSP stream, starting detection")
     back_sub = cv2.createBackgroundSubtractorMOG2()
     zones = {name: tuple(rect) for name, rect in config["zones"].items()}
     confirm_needed = config["thresholds"]["confirm_frames"]
@@ -225,6 +254,7 @@ def run(config):
     event_frame = None
     prev_gray = None
     prev_centroid = None
+    read_failures = 0
 
     def finish_event(end_time):
         thumbnail_path = save_thumbnail(
@@ -254,9 +284,29 @@ def run(config):
         while True:
             loop_start = time.monotonic()
             ok, frame = cap.read()
-            if not ok:
-                print("warning: frame read failed", file=sys.stderr)
-                break
+            if not ok or frame is None:
+                read_failures += 1
+                if (read_failures == 1
+                        or read_failures % READ_FAILURE_WARN_INTERVAL == 0):
+                    print("warning: frame read failed (consecutive={})".format(
+                        read_failures), file=sys.stderr)
+                if read_failures > MAX_CONSECUTIVE_READ_FAILURES:
+                    print("warning: consecutive frame read failures exceeded"
+                          " limit ({}), reconnecting...".format(
+                              MAX_CONSECUTIVE_READ_FAILURES), file=sys.stderr)
+                    cap.release()
+                    cap = reconnect_capture(config["rtsp_url"])
+                    if cap is None:
+                        print("error: RTSP reconnect failed, giving up",
+                              file=sys.stderr)
+                        return 1
+                    read_failures = 0
+                    prev_gray = None
+                    prev_centroid = None
+                    continue
+                time.sleep(READ_FAILURE_RETRY_SLEEP)
+                continue
+            read_failures = 0
             frame = cv2.resize(
                 frame, (config["processing_width"],
                         int(frame.shape[0] * config["processing_width"]
@@ -299,8 +349,10 @@ def run(config):
     finally:
         if consecutive >= confirm_needed:
             finish_event(datetime.now(timezone.utc))
-        cap.release()
+        if cap is not None:
+            cap.release()
         conn.close()
+    return 0
 
 
 def main(argv=None):
@@ -311,8 +363,7 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     config = load_config(args.config)
-    run(config)
-    return 0
+    return run(config)
 
 
 if __name__ == "__main__":

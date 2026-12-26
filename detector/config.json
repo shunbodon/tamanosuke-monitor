@@ -19,6 +19,8 @@
   },
   "db_path": "events.db",
   "thumbnail_dir": "thumbnails",
+  "merge_gap_seconds": 60,
+  "thumbnail_retention_days": 7,
   "record_dir": "~/tamanosuke-monitor/cam",
   "clip": {
     "pre_seconds": 10,

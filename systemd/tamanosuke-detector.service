@@ -1,0 +1,13 @@
+[Unit]
+Description=tamanosuke detector
+After=tamanosuke-mediamtx.service
+
+[Service]
+User=shunbo
+WorkingDirectory=/home/shunbo/tamanosuke-monitor/detector
+ExecStart=/usr/bin/python3 detector.py
+EnvironmentFile=/home/shunbo/tamanosuke-monitor/.env
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

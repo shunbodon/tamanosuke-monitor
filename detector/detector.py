@@ -30,6 +30,8 @@ RECONNECT_DELAY_SECONDS = 5
 MAX_RECONNECT_ATTEMPTS = 5
 # 生存確認ログの出力間隔(秒)。処理フレーム数を定期出力する。
 STATS_INTERVAL_SECONDS = 30
+# サムネイル保持期間切れの掃除間隔(秒)。起動時と1日1回掃除する。
+THUMBNAIL_CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
 
 
 def load_config(path):
@@ -242,8 +244,39 @@ def save_thumbnail(frame, thumbnail_dir, started_at):
     return path
 
 
+def cleanup_old_thumbnails(thumbnail_dir, retention_days, now_timestamp=None):
+    """保持期間より古いサムネイルを削除する。events.db の行は残す。
+
+    削除したファイル数を返す。ディレクトリがなければ何もしない。
+    """
+    if retention_days is None or retention_days < 0:
+        return 0
+    if not os.path.isdir(thumbnail_dir):
+        return 0
+    if now_timestamp is None:
+        now_timestamp = time.time()
+    cutoff = now_timestamp - retention_days * 24 * 60 * 60
+    deleted = 0
+    for name in os.listdir(thumbnail_dir):
+        path = os.path.join(thumbnail_dir, name)
+        try:
+            if not os.path.isfile(path):
+                continue
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+                deleted += 1
+        except OSError:
+            continue
+    if deleted:
+        print("info: cleaned up {} old thumbnails".format(deleted))
+    return deleted
+
+
 def run(config):
     conn = init_db(config["db_path"])
+    retention_days = config.get("thumbnail_retention_days", 7)
+    cleanup_old_thumbnails(config["thumbnail_dir"], retention_days)
+    merge_gap = timedelta(seconds=config.get("merge_gap_seconds", 60))
     cap = open_capture(config["rtsp_url"])
     print("info: connected to RTSP stream, starting detection")
     back_sub = cv2.createBackgroundSubtractorMOG2()
@@ -257,20 +290,27 @@ def run(config):
     event_score = 0.0
     event_centroid = (0.0, 0.0)
     event_frame = None
+    # 統合待ちイベント(検知が途切れたが merge_gap 以内は確定しない)。
+    pending_start = None
+    pending_end = None
+    pending_zone = None
+    pending_score = 0.0
+    pending_centroid = (0.0, 0.0)
+    pending_frame = None
     prev_gray = None
     prev_centroid = None
     read_failures = 0
 
-    def finish_event(end_time):
+    def write_event(start, end_time, zone, score, centroid, frame):
         thumbnail_path = save_thumbnail(
-            event_frame, config["thumbnail_dir"], event_start
+            frame, config["thumbnail_dir"], start
         )
         event = {
-            "started_at": event_start.isoformat(),
+            "started_at": start.isoformat(),
             "ended_at": end_time.isoformat(),
-            "zone": event_zone,
-            "score": event_score,
-            "centroid": event_centroid,
+            "zone": zone,
+            "score": score,
+            "centroid": centroid,
         }
         record_event(
             conn,
@@ -285,6 +325,26 @@ def run(config):
         print("event: zone={} score={:.2f} {}".format(
             event["zone"], event["score"], event["started_at"]))
 
+    def finalize_pending():
+        nonlocal pending_start, pending_end, pending_zone
+        nonlocal pending_score, pending_centroid, pending_frame
+        if pending_start is None:
+            return
+        write_event(
+            pending_start, pending_end, pending_zone,
+            pending_score, pending_centroid, pending_frame,
+        )
+        pending_start = None
+        pending_end = None
+        pending_zone = None
+        pending_score = 0.0
+        pending_centroid = (0.0, 0.0)
+        pending_frame = None
+
+    def expire_pending_if_needed(now):
+        if pending_start is not None and now - pending_end > merge_gap:
+            finalize_pending()
+
     try:
         # 読み取りと処理の分離: フレームは常時読み捨てて最新だけ保持し、
         # 処理間隔(1/sample_fps)が来たときの最新フレームだけ処理する。
@@ -292,6 +352,7 @@ def run(config):
         # 破損・遅延を累積させるため、成功時はsleepを挟まず読み続ける。
         next_process_time = 0.0
         last_stats_time = time.monotonic()
+        last_cleanup_mono = time.monotonic()
         processed_frames = 0
         stats_window_frames = 0
         while True:
@@ -335,27 +396,55 @@ def run(config):
             )
             prev_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             now = datetime.now(timezone.utc)
+            expire_pending_if_needed(now)
 
             if detected:
                 zone = zone_of_point(zones, centroid[0], centroid[1])
                 if consecutive == 0:
-                    event_start = now
-                    event_zone = zone
-                    event_score = score
-                    event_centroid = centroid
-                    event_frame = frame.copy()
+                    if pending_start is not None:
+                        # merge_gap 以内の再検知は同一イベントとして継続する。
+                        # 既に確定済みの継続なので confirm 不要で継続扱いにする。
+                        event_start = pending_start
+                        event_zone = pending_zone
+                        event_score = pending_score
+                        event_centroid = pending_centroid
+                        event_frame = pending_frame
+                        pending_start = None
+                        pending_end = None
+                        pending_zone = None
+                        pending_score = 0.0
+                        pending_centroid = (0.0, 0.0)
+                        pending_frame = None
+                        if score > event_score:
+                            event_score = score
+                            event_frame = frame.copy()
+                        event_centroid = centroid
+                        consecutive = confirm_needed
+                    else:
+                        event_start = now
+                        event_zone = zone
+                        event_score = score
+                        event_centroid = centroid
+                        event_frame = frame.copy()
+                        consecutive = 1
                 else:
                     event_score = max(event_score, score)
                     event_centroid = centroid
                     if score >= event_score:
                         event_frame = frame.copy()
-                consecutive += 1
+                    consecutive += 1
                 prev_centroid = centroid
                 if consecutive == confirm_needed:
                     pass  # 確定: イベント継続中として終了待ち
             else:
                 if consecutive >= confirm_needed:
-                    finish_event(now)
+                    # すぐ確定せず統合待ちにする。DB記録は確定時に1件だけ。
+                    pending_start = event_start
+                    pending_end = now
+                    pending_zone = event_zone
+                    pending_score = event_score
+                    pending_centroid = event_centroid
+                    pending_frame = event_frame
                 consecutive = 0
                 prev_centroid = None
 
@@ -370,11 +459,21 @@ def run(config):
                           processed_frames))
                 last_stats_time = now_mono
                 stats_window_frames = 0
+            if now_mono - last_cleanup_mono >= THUMBNAIL_CLEANUP_INTERVAL_SECONDS:
+                cleanup_old_thumbnails(
+                    config["thumbnail_dir"], retention_days)
+                last_cleanup_mono = now_mono
     except KeyboardInterrupt:
         pass
     finally:
+        end_now = datetime.now(timezone.utc)
         if consecutive >= confirm_needed:
-            finish_event(datetime.now(timezone.utc))
+            write_event(
+                event_start, end_now, event_zone,
+                event_score, event_centroid, event_frame,
+            )
+        elif pending_start is not None:
+            finalize_pending()
         if cap is not None:
             cap.release()
         conn.close()

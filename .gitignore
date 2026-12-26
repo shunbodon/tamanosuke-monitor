@@ -6,3 +6,5 @@ __pycache__/
 cam/
 auto.crt
 auto.key
+detector/events.db
+detector/thumbnails/

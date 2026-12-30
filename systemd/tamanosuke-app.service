@@ -1,0 +1,14 @@
+[Unit]
+Description=tamanosuke Web UI
+After=tamanosuke-mediamtx.service tamanosuke-detector.service network-online.target
+Wants=network-online.target
+
+[Service]
+User=shunbo
+WorkingDirectory=/home/shunbo/tamanosuke-monitor
+ExecStart=/usr/bin/python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -8,3 +8,5 @@ auto.crt
 auto.key
 detector/events.db
 detector/thumbnails/
+app/clips/
+detector/config.json.tmp

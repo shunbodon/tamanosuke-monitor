@@ -34,6 +34,9 @@ ZONE_DISPLAY_NAMES = {
     "wheel": "回し車",
     "house_entrance": "おうちの入り口",
     "water": "お水",
+    "food": "餌場",
+    "toilet": "トイレ",
+    "bath": "お風呂",
 }
 
 # RTSP参加直後はキーフレーム前の不完全フレームでデコードエラーが起きるのが

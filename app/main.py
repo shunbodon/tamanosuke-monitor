@@ -1,8 +1,9 @@
-"""たまのすけ見守り Web UI (前半)。
+"""たまのすけ見守り Web UI。
 
-- / : イベント一覧 (新しい順 / おすすめ順)
+- / : メイン画面 (ライブ映像 + 直近イベント)
+- /events : 全体一覧 (日付絞り込み・新しい順 / おすすめ順・ページング)
 - /events/{id} : イベント詳細 + クリップ再生・ダウンロード
-- /events/{id}/clip : クリップ配信 (なければ生成してキャッシュ)
+- /events/{id}/clip : クリップ配信 (なければ生成してキャッシュ、Range対応)
 - /thumbnails/{name} : サムネイル配信
 - /tune : ゾーン調整 (ドラッグで矩形指定・config.json 保存)
 
@@ -10,6 +11,7 @@
 """
 
 import html
+import logging
 import shutil
 import sqlite3
 import subprocess
@@ -29,6 +31,7 @@ from .store import (
     event_thumbnail,
     format_jst,
     get_event,
+    jst_day_utc_range,
     latest_thumbnail,
     list_events,
     load_config,
@@ -41,6 +44,13 @@ from .store import (
     view_url,
     zone_display_name,
 )
+
+logger = logging.getLogger("tamanosuke.app")
+
+# メイン画面に並べる直近イベントの件数。
+RECENT_EVENT_COUNT = 10
+# 日付入力のプレースホルダー用。実値はクエリから受ける。
+DATE_QUERY_PARAM = "day"
 
 app = FastAPI(title="tamanosuke-monitor", docs_url=None, redoc_url=None)
 
@@ -80,6 +90,27 @@ footer { max-width: 760px; margin: 0 auto; padding: 0 12px 24px;
 .pager { display: flex; justify-content: space-between; margin: 16px 0; }
 .pager a { padding: 8px 16px; background: #fff; border: 1px solid #c9bda9;
   border-radius: 8px; text-decoration: none; color: #4a3728; }
+.pages { display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+  justify-content: center; margin: 12px 0; }
+.pages a, .pages span.cur { padding: 6px 12px; border-radius: 8px;
+  text-decoration: none; font-size: 14px; }
+.pages a { background: #fff; border: 1px solid #c9bda9; color: #4a3728; }
+.pages span.cur { background: #4a3728; color: #fff; font-weight: bold; }
+.pages span.gap { color: #888; }
+.live-frame { background: #000; border-radius: 8px; overflow: hidden; }
+.live-frame iframe { display: block; width: 100%; height: 420px; border: 0;
+  background: #000; }
+.live-fallback { font-size: 14px; margin: 8px 0 0; }
+.section-head { display: flex; justify-content: space-between;
+  align-items: baseline; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.section-head a.more { font-size: 14px; color: #4a3728; }
+.filter { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  background: #fff; border: 1px solid #e3dccf; border-radius: 8px;
+  padding: 8px 12px; margin: 8px 0 12px; font-size: 14px; }
+.filter input[type="date"] { font-size: 15px; padding: 6px 8px;
+  border: 1px solid #c9bda9; border-radius: 8px; }
+.filter .btn { padding: 6px 14px; font-size: 14px; }
+.filter a.clear { color: #4a3728; }
 img.hero { width: 100%; border-radius: 8px; background: #222; }
 dl.facts { background: #fff; border: 1px solid #e3dccf; border-radius: 8px;
   padding: 10px 14px; }
@@ -116,6 +147,7 @@ dl.facts dd { margin: 0 0 8px; font-size: 16px; }
 @media (max-width: 520px) {
   .card img, .no-thumb { width: 120px; height: 68px; }
   nav a { margin-left: 8px; }
+  .live-frame iframe { height: 260px; }
 }
 """
 
@@ -128,7 +160,7 @@ def layout(title: str, body: str, live_url: str) -> str:
         "<style>\n" + APP_CSS + "\n</style>\n</head>\n<body>\n"
         "<header class=\"top\"><div class=\"top-inner\">"
         "<a class=\"brand\" href=\"/\">🐹 たまのすけ見守り</a>"
-        "<nav><a href=\"/\">一覧</a><a href=\"/tune\">ゾーン調整</a>"
+        "<nav><a href=\"/events\">一覧</a><a href=\"/tune\">ゾーン調整</a>"
         "<a class=\"live\" href=\"" + html.escape(live_url, quote=True) + "\">"
         "📺 ライブ映像</a></nav>"
         "</div></header>\n<main>\n" + body + "\n</main>\n"
@@ -142,7 +174,7 @@ def error_page(title: str, message: str, live_url: str) -> str:
     body = (
         "<h1>" + html.escape(title) + "</h1>\n"
         "<div class=\"notice error\">" + html.escape(message) + "</div>\n"
-        "<p><a class=\"back\" href=\"/\">← 一覧に戻る</a></p>"
+        "<p><a class=\"back\" href=\"/events\">← 一覧に戻る</a></p>"
     )
     return layout(title, body, live_url)
 
@@ -157,18 +189,38 @@ def _load_config_for_page():
         return None, "config.json を読めませんでした。"
 
 
-def index_html(config: dict, rows, total: int, sort: str, limit: int, offset: int) -> str:
+def event_card_html(config: dict, row: dict) -> str:
+    thumb = event_thumbnail(config, row["thumbnail_path"])
+    if thumb is not None:
+        img = "<img src=\"/thumbnails/{}\" alt=\"サムネイル\" loading=\"lazy\">".format(
+            quote(thumb.name))
+    else:
+        img = "<div class=\"no-thumb\">サムネイルなし<br>(保持期間切れ等)</div>"
+    return (
+        "<a class=\"card\" href=\"/events/{}\">".format(int(row["id"]))
+        + img
+        + "<div><div class=\"time\">{}</div>".format(
+            html.escape(format_jst(row["started_at"])))
+        + "<div class=\"meta\">{} ({})</div>".format(
+            html.escape(zone_display_name(row["zone"])),
+            html.escape(str(row["zone"])))
+        + "<div class=\"score\">スコア {:.2f}</div>".format(float(row["score"]))
+        + "</div></a>"
+    )
+
+
+def home_html(config: dict, rows, total: int) -> str:
     live = view_url(config)
-    new_cls = "" if sort == SORT_SCORE else " class=\"current\""
-    score_cls = " class=\"current\"" if sort == SORT_SCORE else ""
+    live_escaped = html.escape(live, quote=True)
     parts = [
-        "<div class=\"toolbar\">",
-        "<div class=\"sort\">",
-        "<a href=\"/?sort=new\"{}>🕒 新しい順</a>".format(new_cls),
-        "<a href=\"/?sort=score\"{}>⭐ おすすめ順</a>".format(score_cls),
-        "</div>",
-        "<div class=\"count\">全 {} 件</div>".format(total),
-        "</div>",
+        "<h1>📺 ライブ映像</h1>",
+        "<div class=\"live-frame\">"
+        "<iframe src=\"" + live_escaped + "\" title=\"ライブ映像\" "
+        "allow=\"autoplay; fullscreen\"></iframe></div>",
+        "<p class=\"live-fallback\">映像が出ない場合は "
+        "<a href=\"" + live_escaped + "\">ライブ映像ページを開く</a>。</p>",
+        "<div class=\"section-head\"><h2>🕒 直近のイベント</h2>"
+        "<a class=\"more\" href=\"/events\">全体一覧 → (全 {} 件)</a></div>".format(total),
     ]
     if not rows and total == 0:
         parts.append(
@@ -176,47 +228,168 @@ def index_html(config: dict, rows, total: int, sort: str, limit: int, offset: in
             "detector が稼働しているか確認してください。</div>"
         )
     for row in rows:
-        thumb = event_thumbnail(config, row["thumbnail_path"])
-        if thumb is not None:
-            img = "<img src=\"/thumbnails/{}\" alt=\"サムネイル\" loading=\"lazy\">".format(
-                quote(thumb.name))
-        else:
-            img = "<div class=\"no-thumb\">サムネイルなし<br>(保持期間切れ等)</div>"
-        parts.append(
-            "<a class=\"card\" href=\"/events/{}\">".format(int(row["id"]))
-            + img
-            + "<div><div class=\"time\">{}</div>".format(
-                html.escape(format_jst(row["started_at"])))
-            + "<div class=\"meta\">{} ({})</div>".format(
-                html.escape(zone_display_name(row["zone"])),
-                html.escape(str(row["zone"])))
-            + "<div class=\"score\">スコア {:.2f}</div>".format(float(row["score"]))
-            + "</div></a>"
-        )
-    prev_link = ""
-    if offset > 0:
-        prev_offset = max(0, offset - limit)
-        prev_link = "<a href=\"/?sort={}&limit={}&offset={}\">← 前へ</a>".format(
-            sort, limit, prev_offset)
-    next_link = ""
-    if offset + len(rows) < total:
-        next_link = "<a href=\"/?sort={}&limit={}&offset={}\">次へ →</a>".format(
-            sort, limit, offset + len(rows))
-    if prev_link or next_link:
-        parts.append("<div class=\"pager\"><span>{}</span><span>{}</span></div>".format(
-            prev_link, next_link))
-    title = "イベント一覧"
-    return layout(title, "\n".join(parts), live)
+        parts.append(event_card_html(config, row))
+    return layout("メイン", "\n".join(parts), live)
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(
+def index():
+    config, err = _load_config_for_page()
+    if err is not None:
+        return HTMLResponse(
+            layout("メイン",
+                   "<div class=\"notice error\">" + html.escape(err) + "</div>",
+                   "http://shunbopi:8889/cam/"),
+            status_code=500,
+        )
+    try:
+        conn = open_db(config)
+    except sqlite3.Error:
+        return HTMLResponse(
+            error_page("メイン",
+                       "events.db を開けませんでした。"
+                       "detector が稼働しているか確認してください。",
+                       view_url(config)),
+            status_code=500,
+        )
+    try:
+        total = count_events(conn)
+        rows = [dict(row) for row in list_events(
+            conn, "new", RECENT_EVENT_COUNT, 0)]
+    except (sqlite3.Error, ValueError):
+        return HTMLResponse(
+            error_page("メイン", "イベントの読み込みに失敗しました。",
+                       view_url(config)),
+            status_code=500,
+        )
+    finally:
+        conn.close()
+    return home_html(config, rows, total)
+
+
+def _events_url(sort: str, limit: int, page: int, day: str) -> str:
+    url = "/events?sort={}&limit={}&page={}".format(
+        quote(sort, safe=""), limit, page)
+    if day:
+        url += "&day=" + quote(day, safe="")
+    return url
+
+
+def _page_numbers(page: int, total_pages: int):
+    """ページ番号表示用の番号リスト。間引き箇所は None (…表示)。"""
+    if total_pages <= 9:
+        return list(range(1, total_pages + 1))
+    numbers = [1]
+    start = max(2, page - 2)
+    end = min(total_pages - 1, page + 2)
+    if start > 2:
+        numbers.append(None)
+    numbers.extend(range(start, end + 1))
+    if end < total_pages - 1:
+        numbers.append(None)
+    numbers.append(total_pages)
+    return numbers
+
+
+def events_html(config: dict, rows, total: int, sort: str, limit: int,
+                page: int, day: str) -> str:
+    live = view_url(config)
+    total_pages = max(1, (total + limit - 1) // limit)
+    page = max(1, min(page, total_pages))
+    new_cls = "" if sort == SORT_SCORE else " class=\"current\""
+    score_cls = " class=\"current\"" if sort == SORT_SCORE else ""
+    parts = [
+        "<h1>イベント一覧</h1>",
+        "<div class=\"toolbar\">",
+        "<div class=\"sort\">",
+        "<a href=\"{}\"{}>🕒 新しい順</a>".format(
+            _events_url("new", limit, 1, day), new_cls),
+        "<a href=\"{}\"{}>⭐ おすすめ順</a>".format(
+            _events_url(SORT_SCORE, limit, 1, day), score_cls),
+        "</div>",
+        "<div class=\"count\">全 {} 件 ({} / {} ページ)</div>".format(
+            total, page, total_pages),
+        "</div>",
+        "<form class=\"filter\" method=\"get\" action=\"/events\">",
+        "<label for=\"day\">📅 日付:</label>",
+        "<input type=\"date\" id=\"day\" name=\"day\" value=\"{}\">".format(
+            html.escape(day, quote=True)),
+        "<input type=\"hidden\" name=\"sort\" value=\"{}\">".format(
+            html.escape(sort, quote=True)),
+        "<input type=\"hidden\" name=\"limit\" value=\"{}\">".format(limit),
+        "<button class=\"btn\" type=\"submit\">絞り込む</button>",
+    ]
+    if day:
+        parts.append(
+            "<a class=\"clear\" href=\"{}\">クリア</a>".format(
+                _events_url(sort, limit, 1, "")))
+    parts.append("</form>")
+    if not rows and total == 0:
+        if day:
+            parts.append(
+                "<div class=\"notice\">この日のイベントはありません。</div>"
+            )
+        else:
+            parts.append(
+                "<div class=\"notice\">まだイベントがありません。"
+                "detector が稼働しているか確認してください。</div>"
+            )
+    for row in rows:
+        parts.append(event_card_html(config, row))
+    prev_link = ""
+    if page > 1:
+        prev_link = "<a href=\"{}\">← 前へ</a>".format(
+            _events_url(sort, limit, page - 1, day))
+    next_link = ""
+    if page < total_pages:
+        next_link = "<a href=\"{}\">次へ →</a>".format(
+            _events_url(sort, limit, page + 1, day))
+    if total_pages > 1:
+        nums = []
+        for number in _page_numbers(page, total_pages):
+            if number is None:
+                nums.append("<span class=\"gap\">…</span>")
+            elif number == page:
+                nums.append("<span class=\"cur\">{}</span>".format(number))
+            else:
+                nums.append("<a href=\"{}\">{}</a>".format(
+                    _events_url(sort, limit, number, day), number))
+        parts.append("<div class=\"pages\">"
+                     "<a href=\"{}\" title=\"最初のページ\">⏮ 最初</a>".format(
+                         _events_url(sort, limit, 1, day))
+                     + "".join(nums)
+                     + "<a href=\"{}\" title=\"最終ページ\">最終 ⏭</a>"
+                     "</div>".format(
+                         _events_url(sort, limit, total_pages, day)))
+    if prev_link or next_link:
+        parts.append("<div class=\"pager\"><span>{}</span><span>{}</span></div>".format(
+            prev_link, next_link))
+    return layout("イベント一覧", "\n".join(parts), live)
+
+
+@app.get("/events", response_class=HTMLResponse)
+def events(
     sort: str = Query("new"),
     limit: int = Query(50),
+    page: int = Query(1),
+    day: str = Query(""),
+    # 旧 /?offset= 互換: offset 指定時は対応ページを開く。
     offset: int = Query(0),
 ):
     if sort not in ("new", SORT_SCORE):
         sort = "new"
+    limit = max(1, min(limit, 200))
+    if offset > 0 and page <= 1:
+        page = offset // limit + 1
+    page = max(1, page)
+    day = (day or "").strip()
+    since = until = None
+    if day:
+        day_range = jst_day_utc_range(day)
+        if day_range is None:
+            day = ""
+        else:
+            since, until = day_range
     config, err = _load_config_for_page()
     if err is not None:
         return HTMLResponse(
@@ -236,8 +409,11 @@ def index(
             status_code=500,
         )
     try:
-        total = count_events(conn)
-        rows = [dict(row) for row in list_events(conn, sort, limit, offset)]
+        total = count_events(conn, since, until)
+        total_pages = max(1, (total + limit - 1) // limit)
+        page = min(page, total_pages)
+        rows = [dict(row) for row in list_events(
+            conn, sort, limit, (page - 1) * limit, since, until)]
     except (sqlite3.Error, ValueError):
         return HTMLResponse(
             error_page("イベント一覧", "イベントの読み込みに失敗しました。",
@@ -246,14 +422,13 @@ def index(
         )
     finally:
         conn.close()
-    return index_html(config, rows, total, sort,
-                      max(1, min(limit, 200)), max(0, offset))
+    return events_html(config, rows, total, sort, limit, page, day)
 
 
 def detail_html(config: dict, row: dict) -> str:
     live = view_url(config)
     event_id = int(row["id"])
-    parts = ["<p><a class=\"back\" href=\"/\">← 一覧に戻る</a></p>"]
+    parts = ["<p><a class=\"back\" href=\"/events\">← 一覧に戻る</a></p>"]
     thumb = event_thumbnail(config, row["thumbnail_path"])
     if thumb is not None:
         parts.append(
@@ -308,8 +483,8 @@ def detail_html(config: dict, row: dict) -> str:
             "MediaMTX の録画設定を確認してください。</div>")
     else:
         parts.append(
-            "<video controls preload=\"none\" src=\"/events/{}/clip\"></video>".format(
-                event_id)
+            "<video controls playsinline preload=\"metadata\" "
+            "src=\"/events/{}/clip\"></video>".format(event_id)
             + "<p><a class=\"btn\" href=\"/events/{}/clip?download=1\">"
             "⬇ ダウンロード</a></p>".format(event_id))
     parts.append("</section>")
@@ -350,8 +525,60 @@ def event_detail(event_id: int):
     return detail_html(config, dict(row))
 
 
+def _parse_range(range_header: str, size: int):
+    """Range要求を (start, end) の閉区間に変換する。
+
+    形式が不正なら None、範囲外なら "oob" を返す。
+    単一範囲のみ対応 (複数範囲は先頭だけ使う)。
+    """
+    if not range_header.startswith("bytes="):
+        return None
+    spec = range_header[len("bytes="):].split(",")[0].strip()
+    if "-" not in spec:
+        return None
+    first, _, last = spec.partition("-")
+    first = first.strip()
+    last = last.strip()
+    try:
+        if not first:
+            # bytes=-N : 末尾Nバイト。
+            suffix = int(last)
+            if suffix <= 0:
+                return None
+            start = max(0, size - suffix)
+            end = size - 1
+        else:
+            start = int(first)
+            end = int(last) if last else size - 1
+    except ValueError:
+        return None
+    if start >= size:
+        return "oob"
+    end = min(end, size - 1)
+    if end < start:
+        return None
+    return start, end
+
+
+def _clip_range_response(path, size: int, start: int, end: int) -> Response:
+    length = end - start + 1
+    with open(path, "rb") as f:
+        f.seek(start)
+        body = f.read(length)
+    return Response(
+        content=body,
+        status_code=206,
+        media_type="video/mp4",
+        headers={
+            "Content-Range": "bytes {}-{}/{}".format(start, end, size),
+            "Content-Length": str(len(body)),
+            "Accept-Ranges": "bytes",
+        },
+    )
+
+
 @app.get("/events/{event_id}/clip")
-def event_clip(event_id: int, download: int = Query(0)):
+def event_clip(request: Request, event_id: int, download: int = Query(0)):
     try:
         config = load_config()
     except (OSError, ValueError):
@@ -371,13 +598,45 @@ def event_clip(event_id: int, download: int = Query(0)):
             config, event_id, row["started_at"], row["ended_at"])
     except ClipError as exc:
         raise HTTPException(exc.status_code, str(exc))
-    headers = None
     if download:
-        headers = {
-            "Content-Disposition":
-                "attachment; filename=\"event_{}.mp4\"".format(event_id)
-        }
-    return FileResponse(str(path), media_type="video/mp4", headers=headers)
+        return FileResponse(
+            str(path),
+            media_type="video/mp4",
+            headers={
+                "Content-Disposition":
+                    "attachment; filename=\"event_{}.mp4\"".format(event_id),
+                "Accept-Ranges": "bytes",
+            },
+        )
+    # スマホブラウザの部分読み込み (シーク・先読み) 用に Range 対応する。
+    # 古い Starlette の FileResponse は Range 未対応のため自前で処理する。
+    try:
+        size = path.stat().st_size
+    except OSError:
+        raise HTTPException(500, "クリップを読めませんでした。")
+    range_header = request.headers.get("range")
+    if range_header:
+        parsed = _parse_range(range_header.strip(), size)
+        if parsed == "oob":
+            return Response(
+                status_code=416,
+                media_type="video/mp4",
+                headers={
+                    "Content-Range": "bytes */{}".format(size),
+                    "Accept-Ranges": "bytes",
+                },
+            )
+        if parsed is not None:
+            start, end = parsed
+            try:
+                return _clip_range_response(path, size, start, end)
+            except OSError:
+                raise HTTPException(500, "クリップを読めませんでした。")
+    return FileResponse(
+        str(path),
+        media_type="video/mp4",
+        headers={"Accept-Ranges": "bytes"},
+    )
 
 
 @app.get("/thumbnails/{name}")
@@ -400,7 +659,10 @@ TUNE_JS = """
 var ZONE_META = [
   {id: "wheel", label: "回し車", color: "#e74c3c"},
   {id: "house_entrance", label: "おうちの入り口", color: "#27ae60"},
-  {id: "water", label: "お水", color: "#2980db"}
+  {id: "water", label: "お水", color: "#2980db"},
+  {id: "food", label: "餌場", color: "#e67e22"},
+  {id: "toilet", label: "トイレ", color: "#8e44ad"},
+  {id: "bath", label: "お風呂", color: "#16a085"}
 ];
 var zones = {};
 var activeZone = "wheel";
@@ -589,6 +851,9 @@ def tune_html(config: dict) -> str:
         ("wheel", "回し車", "#e74c3c"),
         ("house_entrance", "おうちの入り口", "#27ae60"),
         ("water", "お水", "#2980db"),
+        ("food", "餌場", "#e67e22"),
+        ("toilet", "トイレ", "#8e44ad"),
+        ("bath", "お風呂", "#16a085"),
     ):
         tabs.append(
             "<button type=\"button\" data-zone=\"{}\" style=\"color: {}\">"

@@ -5,6 +5,7 @@ ffmpeg で切り出す。セグメントをまたぐ場合は部分ごとに切�
 concat でつなげる。結果は app/clips/ にキャッシュする。
 """
 
+import logging
 import os
 import re
 import shutil
@@ -14,6 +15,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .store import clips_dir, clip_margins, parse_time, record_dir
+
+logger = logging.getLogger("tamanosuke.clips")
 
 # MediaMTX の recordPath 由来: cam/2026-12-30_12-00-00.mp4
 SEGMENT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})\.(mp4|m4s|mkv)$")
@@ -134,7 +137,17 @@ def plan_parts(resolved, clip_start: datetime, clip_end: datetime):
     return parts
 
 
-def _run_ffmpeg(args):
+def _stderr_tail(stderr: str, max_lines: int = 5, max_chars: int = 500) -> str:
+    """ログ用の stderr 要点。パス類のみで秘密情報は含まない。"""
+    lines = [line.strip() for line in (stderr or "").strip().splitlines()
+             if line.strip()]
+    tail = "\n".join(lines[-max_lines:])
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return tail
+
+
+def _run_ffmpeg(args, label: str = "clip"):
     try:
         proc = subprocess.run(
             args,
@@ -143,14 +156,18 @@ def _run_ffmpeg(args):
             timeout=FFMPEG_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
+        logger.warning("ffmpeg timeout (%s)", label)
         raise ClipError("ffmpeg の処理が時間切れになりました。")
     except OSError:
+        logger.warning("ffmpeg exec failed (%s)", label)
         raise ClipError("ffmpeg を実行できませんでした。")
     if proc.returncode != 0:
         detail = (proc.stderr or "").strip().splitlines()
         hint = detail[-1].strip() if detail else ""
         if hint and len(hint) > 200:
             hint = hint[:200] + "…"
+        logger.warning("ffmpeg failed (%s): %s",
+                       label, _stderr_tail(proc.stderr or ""))
         message = "ffmpeg での切り出しに失敗しました。"
         if hint:
             message += " ({})".format(hint)
@@ -158,24 +175,27 @@ def _run_ffmpeg(args):
     return proc
 
 
-def _cut_single(path: Path, offset: float, duration: float, output: Path):
+def _cut_single(path: Path, offset: float, duration: float, output: Path,
+                label: str = "clip"):
     _run_ffmpeg([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-ss", "{:.3f}".format(offset),
         "-i", str(path),
         "-t", "{:.3f}".format(duration),
         "-c", "copy",
+        "-movflags", "+faststart",
         "-avoid_negative_ts", "make_zero",
         str(output),
-    ])
+    ], label=label)
 
 
-def _cut_multi(parts, output: Path, work_dir: Path):
+def _cut_multi(parts, output: Path, work_dir: Path, label: str = "clip"):
     part_files = []
     try:
         for index, (path, offset, duration) in enumerate(parts):
             part_file = work_dir / "part_{:02d}.mp4".format(index)
-            _cut_single(path, offset, duration, part_file)
+            _cut_single(path, offset, duration, part_file,
+                        label="{} part{}".format(label, index))
             part_files.append(part_file)
         list_file = work_dir / "concat.txt"
         with open(list_file, "w", encoding="utf-8") as f:
@@ -188,8 +208,9 @@ def _cut_multi(parts, output: Path, work_dir: Path):
             "-f", "concat", "-safe", "0",
             "-i", str(list_file),
             "-c", "copy",
+            "-movflags", "+faststart",
             str(output),
-        ])
+        ], label=label + " concat")
     finally:
         for part_file in part_files:
             try:
@@ -233,13 +254,22 @@ def build_clip(config: dict, event_id: int, started_at: str, ended_at: str) -> P
         if output.is_file() and output.stat().st_size > 0:
             return output
         output.parent.mkdir(parents=True, exist_ok=True)
-        tmp_output = output.with_suffix(".mp4.tmp")
+        # 一時ファイルも .mp4 にする。拡張子 .tmp では ffmpeg が
+        # 出力形式を判別できず "Error opening output files:
+        # Invalid argument" で失敗するため。
+        tmp_output = output.with_name(output.stem + ".tmp.mp4")
+        # 旧形式の一時ファイルが残っていれば掃除する (無ければ何もしない)。
+        try:
+            output.with_suffix(".mp4.tmp").unlink()
+        except OSError:
+            pass
+        label = "event {}".format(int(event_id))
         try:
             if len(parts) == 1:
                 path, offset, duration = parts[0]
-                _cut_single(path, offset, duration, tmp_output)
+                _cut_single(path, offset, duration, tmp_output, label=label)
             else:
-                _cut_multi(parts, tmp_output, output.parent)
+                _cut_multi(parts, tmp_output, output.parent, label=label)
         except ClipError:
             try:
                 tmp_output.unlink()

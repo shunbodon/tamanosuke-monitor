@@ -14,10 +14,13 @@ ZONE_DISPLAY_NAMES = {
     "wheel": "回し車",
     "house_entrance": "おうちの入り口",
     "water": "お水",
+    "food": "餌場",
+    "toilet": "トイレ",
+    "bath": "お風呂",
 }
 
 # /tune で編集できるゾーン。whole は全画面固定で変更しない。
-TUNEABLE_ZONES = ["wheel", "house_entrance", "water"]
+TUNEABLE_ZONES = ["wheel", "house_entrance", "water", "food", "toilet", "bath"]
 
 DEFAULT_VIEW_URL = "http://shunbopi:8889/cam/"
 DEFAULT_RTSP_URL = "rtsp://localhost:8554/cam"
@@ -143,23 +146,57 @@ def open_db(config: dict) -> sqlite3.Connection:
     return conn
 
 
-def count_events(conn: sqlite3.Connection) -> int:
-    (count,) = conn.execute("SELECT COUNT(*) FROM events").fetchone()
+def jst_day_utc_range(day: str):
+    """JSTの日付 (YYYY-MM-DD) を events 検索用のUTC範囲に変換する。
+
+    成功したら (since, until) のISO文字列タプル、形式が不正なら None。
+    detector は started_at をUTCのISO文字列で記録しているため、
+    JSTの1日 = UTCの前日15:00〜当日15:00 で文字列比較できる。
+    """
+    try:
+        morning = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=JST)
+    except (TypeError, ValueError):
+        return None
+    since = morning.astimezone(timezone.utc).isoformat()
+    until = (morning + timedelta(days=1)).astimezone(timezone.utc).isoformat()
+    return since, until
+
+
+def _time_filter(since: str | None, until: str | None):
+    clause = ""
+    params: list = []
+    if since is not None:
+        clause += " WHERE started_at >= ?"
+        params.append(since)
+    if until is not None:
+        clause += " AND" if clause else " WHERE"
+        clause += " started_at < ?"
+        params.append(until)
+    return clause, params
+
+
+def count_events(conn: sqlite3.Connection, since=None, until=None) -> int:
+    clause, params = _time_filter(since, until)
+    (count,) = conn.execute(
+        "SELECT COUNT(*) FROM events" + clause, params
+    ).fetchone()
     return count
 
 
-def list_events(conn: sqlite3.Connection, sort="new", limit=50, offset=0):
+def list_events(conn: sqlite3.Connection, sort="new", limit=50, offset=0,
+               since=None, until=None):
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
     if sort == SORT_SCORE:
         order = "ORDER BY score DESC, id DESC"
     else:
         order = "ORDER BY id DESC"
+    clause, params = _time_filter(since, until)
     return conn.execute(
         "SELECT id, started_at, ended_at, zone, score,"
         " centroid_x, centroid_y, thumbnail_path"
-        " FROM events {} LIMIT ? OFFSET ?".format(order),
-        (limit, offset),
+        " FROM events{} {} LIMIT ? OFFSET ?".format(clause, order),
+        (*params, limit, offset),
     ).fetchall()
 
 

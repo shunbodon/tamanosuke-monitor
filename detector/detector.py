@@ -21,6 +21,13 @@ import numpy as np
 
 LINE_BROADCAST_URL = "https://api.line.me/v2/bot/message/broadcast"
 
+JST = timezone(timedelta(hours=9), "JST")
+
+# ゾーン配置のローカル設定ファイル名。Git管理外で config.json と同じ
+# ディレクトリに置く (pullで上書き・競合しない)。形式は
+# {"zones": {name: [x, y, w, h], ...}} で config.json の zones に上書き統合する。
+LOCAL_ZONES_FILENAME = "zones.local.json"
+
 # 極端スコア除外のデフォルト閾値。スコアがこの値以上の検知は
 # 明かりの変化(照明・IR-CUT・AWBの揺れ)とみなし、イベント記録・
 # サムネイル保存・LINE通知の対象外にする。背景モデルの再学習は行う。
@@ -50,11 +57,93 @@ MAX_RECONNECT_ATTEMPTS = 5
 STATS_INTERVAL_SECONDS = 30
 # サムネイル保持期間切れの掃除間隔(秒)。起動時と1日1回掃除する。
 THUMBNAIL_CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
+# ゾーンファイルの変更確認間隔(秒)。mtimeポーリングで自動再読込する。
+ZONE_RELOAD_CHECK_SECONDS = 5
+# 朝まとめ送信の確認間隔(秒)。
+DIGEST_CHECK_SECONDS = 60
+
+# 深夜の即時通知抑制の既定値(JST)。config の line.quiet_hours で変更可能。
+DEFAULT_QUIET_START_HOUR = 0
+DEFAULT_QUIET_END_HOUR = 8
+# 朝まとめの既定値。config の morning_digest で変更可能。
+DEFAULT_DIGEST_SEND_HOUR = 8
+DEFAULT_DIGEST_EVENING_HOUR = 20
+DEFAULT_DIGEST_COUNT = 3
+
+
+def _local_zones_path(config_path):
+    return os.path.join(os.path.dirname(os.path.abspath(config_path)),
+                        LOCAL_ZONES_FILENAME)
+
+
+def load_local_zones(config_path):
+    """zones.local.json の zones を返す。無効・不在なら空 dict。"""
+    try:
+        with open(_local_zones_path(config_path), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    zones = data.get("zones") if isinstance(data, dict) else None
+    if not isinstance(zones, dict):
+        return {}
+    cleaned = {}
+    for name, rect in zones.items():
+        if (isinstance(rect, (list, tuple)) and len(rect) == 4
+                and all(isinstance(v, (int, float)) for v in rect)):
+            cleaned[name] = [float(v) for v in rect]
+    return cleaned
+
+
+def zone_files_mtime(config_path):
+    """config.json と zones.local.json の mtime を返す。変更検知用。"""
+    mtimes = []
+    for path in (os.path.abspath(config_path),
+                 _local_zones_path(config_path)):
+        try:
+            mtimes.append(os.path.getmtime(path))
+        except OSError:
+            mtimes.append(None)
+    return tuple(mtimes)
 
 
 def load_config(path):
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        config = json.load(f)
+    local = load_local_zones(path)
+    if local:
+        merged = dict(config.get("zones", {}))
+        merged.update(local)
+        config["zones"] = merged
+        config["_zones_source"] = "local"
+    else:
+        config["_zones_source"] = "default"
+    config["_config_path"] = os.path.abspath(path)
+    return config
+
+
+def reload_zones(config):
+    """ゾーン設定をファイルから読み直して config["zones"] を更新する。
+
+    config.json(既定値)に zones.local.json を上書き統合する。
+    読み直せたら True、ファイルが読めなければ False を返す。
+    """
+    path = config.get("_config_path")
+    if not path:
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            fresh = json.load(f)
+    except (OSError, ValueError):
+        return False
+    merged = dict(fresh.get("zones", {}))
+    local = load_local_zones(path)
+    if local:
+        merged.update(local)
+        config["_zones_source"] = "local"
+    else:
+        config["_zones_source"] = "default"
+    config["zones"] = merged
+    return True
 
 
 def init_db(db_path):
@@ -68,7 +157,8 @@ def init_db(db_path):
             score REAL NOT NULL,
             centroid_x REAL NOT NULL,
             centroid_y REAL NOT NULL,
-            thumbnail_path TEXT NOT NULL
+            thumbnail_path TEXT NOT NULL,
+            favorite INTEGER NOT NULL DEFAULT 0
         )"""
     )
     conn.execute(
@@ -77,8 +167,37 @@ def init_db(db_path):
             sent_at TEXT NOT NULL
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS digest_sends (
+            sent_date TEXT PRIMARY KEY,
+            sent_at TEXT NOT NULL
+        )"""
+    )
+    # 既存DBへの安全な移行: favorite 列が無ければ追加する。
+    columns = [row[1] for row in
+               conn.execute("PRAGMA table_info(events)").fetchall()]
+    if "favorite" not in columns:
+        conn.execute("ALTER TABLE events ADD COLUMN"
+                     " favorite INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     return conn
+
+
+def favorite_thumbnail_names(conn):
+    """お気に入りイベントのサムネイルのファイル名集合を返す。
+
+    サムネイル自動削除の除外用。favorite 列が無ければ空集合。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT thumbnail_path FROM events WHERE favorite = 1").fetchall()
+    except sqlite3.Error:
+        return set()
+    names = set()
+    for (thumbnail_path,) in rows:
+        if thumbnail_path:
+            names.add(os.path.basename(thumbnail_path))
+    return names
 
 
 def record_event(conn, started_at, ended_at, zone, score, centroid, thumbnail_path):
@@ -164,10 +283,45 @@ def send_line_broadcast(token, text):
         return res.status
 
 
+def get_quiet_hours(config):
+    """深夜の即時通知抑制時間帯 (JSTの開始時・終了時) を返す。"""
+    line_cfg = config.get("line", {})
+    quiet = line_cfg.get("quiet_hours", {})
+    if not isinstance(quiet, dict):
+        quiet = {}
+    try:
+        start = int(quiet.get("start", DEFAULT_QUIET_START_HOUR))
+        end = int(quiet.get("end", DEFAULT_QUIET_END_HOUR))
+    except (TypeError, ValueError):
+        return DEFAULT_QUIET_START_HOUR, DEFAULT_QUIET_END_HOUR
+    if not (0 <= start <= 24 and 0 <= end <= 24):
+        return DEFAULT_QUIET_START_HOUR, DEFAULT_QUIET_END_HOUR
+    return start, end
+
+
+def in_quiet_hours(now, start, end):
+    """now(UTC想定)が抑制時間帯(JST)なら True。start==end は抑制なし。"""
+    if start == end:
+        return False
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    hour = now.astimezone(JST).hour + now.astimezone(JST).minute / 60.0
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
 def maybe_notify(conn, config, event, now):
-    """LINE_CHANNEL_ACCESS_TOKEN がある場合のみ条件付きで通知する。"""
+    """LINE_CHANNEL_ACCESS_TOKEN がある場合のみ条件付きで通知する。
+
+    深夜の抑制時間帯(JST、既定0:00〜8:00)は送らない。昼間の送信条件
+    (15分以内2回以上・1時間クールダウン)はそのまま維持する。
+    """
     token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
     if not token:
+        return False
+    quiet_start, quiet_end = get_quiet_hours(config)
+    if in_quiet_hours(now, quiet_start, quiet_end):
         return False
     if not should_notify(conn, config["line"], now):
         return False
@@ -175,6 +329,159 @@ def maybe_notify(conn, config, event, now):
     send_line_broadcast(token, text)
     conn.execute("INSERT INTO notifications (sent_at) VALUES (?)", (now.isoformat(),))
     conn.commit()
+    return True
+
+
+def get_digest_config(config):
+    """朝まとめの設定を正規化して返す。"""
+    raw = config.get("morning_digest", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    try:
+        send_hour = int(raw.get("send_hour", DEFAULT_DIGEST_SEND_HOUR))
+    except (TypeError, ValueError):
+        send_hour = DEFAULT_DIGEST_SEND_HOUR
+    try:
+        evening_hour = int(raw.get("evening_hour", DEFAULT_DIGEST_EVENING_HOUR))
+    except (TypeError, ValueError):
+        evening_hour = DEFAULT_DIGEST_EVENING_HOUR
+    try:
+        count = int(raw.get("count", DEFAULT_DIGEST_COUNT))
+    except (TypeError, ValueError):
+        count = DEFAULT_DIGEST_COUNT
+    empty = raw.get("empty", "skip")
+    if empty not in ("skip", "short"):
+        empty = "skip"
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "send_hour": min(23, max(0, send_hour)),
+        "evening_hour": min(23, max(0, evening_hour)),
+        "count": min(10, max(1, count)),
+        "empty": empty,
+    }
+
+
+def digest_window_utc(now_jst_date, send_hour, evening_hour):
+    """まとめ対象期間 (前日evening_hour〜当日send_hour、JST) をUTCのISOで返す。"""
+    morning = datetime(now_jst_date.year, now_jst_date.month, now_jst_date.day,
+                       tzinfo=JST)
+    end_jst = morning + timedelta(hours=send_hour)
+    start_jst = morning - timedelta(days=1) + timedelta(hours=evening_hour)
+    start_utc = start_jst.astimezone(timezone.utc).isoformat()
+    end_utc = end_jst.astimezone(timezone.utc).isoformat()
+    return start_utc, end_utc
+
+
+def pick_digest_events(conn, start_iso, end_iso, count):
+    """対象期間のイベントをスコア上位から count 件返す。
+
+    極端スコアの検知は記録時点で除外済みのため、ここでは除外しない。
+    """
+    try:
+        return conn.execute(
+            "SELECT id, started_at, zone, score FROM events"
+            " WHERE started_at >= ? AND started_at < ?"
+            " ORDER BY score DESC, id DESC LIMIT ?",
+            (start_iso, end_iso, count),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+
+
+def format_digest_message(rows, view_url, app_base_url, date_label):
+    """朝まとめの通知文を作る。rows は (id, started_at, zone, score)。"""
+    lines = ["☀️ 昨晩のたまのすけまとめ ({})".format(date_label)]
+    for event_id, started_at, zone, _score in rows:
+        try:
+            moment = datetime.fromisoformat(started_at)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            time_text = moment.astimezone(JST).strftime("%H:%M")
+        except ValueError:
+            time_text = "??:??"
+        zone_ja = ZONE_DISPLAY_NAMES.get(zone, zone)
+        lines.append("・{} {} #{}".format(time_text, zone_ja, event_id))
+        if app_base_url:
+            lines.append("  {}/events/{}".format(app_base_url, event_id))
+    if not app_base_url:
+        lines.append("📺 視聴はこちら")
+        lines.append(view_url)
+    return "\n".join(lines)
+
+
+def format_digest_empty_message():
+    return ("☀️ おはようございます。\n"
+            "昨晩のもぞもぞは見つかりませんでした💤")
+
+
+def digest_already_sent(conn, date_str):
+    try:
+        row = conn.execute(
+            "SELECT sent_at FROM digest_sends WHERE sent_date = ?",
+            (date_str,)).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def record_digest_sent(conn, date_str, now_iso):
+    """まとめ送信済みを記録する。二重送信防止用。既存なら False。"""
+    try:
+        conn.execute(
+            "INSERT INTO digest_sends (sent_date, sent_at) VALUES (?, ?)",
+            (date_str, now_iso))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        return False
+    except sqlite3.Error:
+        return False
+    return True
+
+
+def maybe_send_digest(conn, config, now):
+    """朝まとめを1日1回だけ送る。送信したら True。
+
+    now はUTC想定。送信時刻(JSTのsend_hour)前・送信済み・無効時は
+    何もしない。イベントが無い日は empty 設定で skip/short を選べる。
+    """
+    digest_cfg = get_digest_config(config)
+    if not digest_cfg["enabled"]:
+        return False
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now_jst = now.astimezone(JST)
+    if now_jst.hour < digest_cfg["send_hour"]:
+        return False
+    date_str = now_jst.date().isoformat()
+    if digest_already_sent(conn, date_str):
+        return False
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+    if not token:
+        return False
+    start_iso, end_iso = digest_window_utc(
+        now_jst.date(), digest_cfg["send_hour"], digest_cfg["evening_hour"])
+    rows = pick_digest_events(conn, start_iso, end_iso, digest_cfg["count"])
+    if not rows and digest_cfg["empty"] == "skip":
+        record_digest_sent(conn, date_str, now.isoformat())
+        print("info: morning digest skipped (no events on {})".format(
+            date_str))
+        return False
+    if rows:
+        app_base_url = os.environ.get("APP_BASE_URL", "").rstrip("/")
+        text = format_digest_message(
+            rows, get_view_url(config), app_base_url,
+            (now_jst.date() - timedelta(days=1)).strftime("%m/%d"))
+    else:
+        text = format_digest_empty_message()
+    try:
+        send_line_broadcast(token, text)
+    except Exception as exc:
+        print("warning: morning digest send failed: {}".format(exc),
+              file=sys.stderr)
+        return False
+    record_digest_sent(conn, date_str, now.isoformat())
+    print("info: morning digest sent for {} ({} events)".format(
+        date_str, len(rows)))
     return True
 
 
@@ -291,9 +598,11 @@ def save_thumbnail(frame, thumbnail_dir, started_at):
     return path
 
 
-def cleanup_old_thumbnails(thumbnail_dir, retention_days, now_timestamp=None):
+def cleanup_old_thumbnails(thumbnail_dir, retention_days, now_timestamp=None,
+                           keep_names=None):
     """保持期間より古いサムネイルを削除する。events.db の行は残す。
 
+    keep_names に含まれるファイル名 (お気に入りのサムネイル) は消さない。
     削除したファイル数を返す。ディレクトリがなければ何もしない。
     """
     if retention_days is None or retention_days < 0:
@@ -302,9 +611,12 @@ def cleanup_old_thumbnails(thumbnail_dir, retention_days, now_timestamp=None):
         return 0
     if now_timestamp is None:
         now_timestamp = time.time()
+    keep = keep_names or set()
     cutoff = now_timestamp - retention_days * 24 * 60 * 60
     deleted = 0
     for name in os.listdir(thumbnail_dir):
+        if name in keep:
+            continue
         path = os.path.join(thumbnail_dir, name)
         try:
             if not os.path.isfile(path):
@@ -322,7 +634,13 @@ def cleanup_old_thumbnails(thumbnail_dir, retention_days, now_timestamp=None):
 def run(config):
     conn = init_db(config["db_path"])
     retention_days = config.get("thumbnail_retention_days", 7)
-    cleanup_old_thumbnails(config["thumbnail_dir"], retention_days)
+    cleanup_old_thumbnails(config["thumbnail_dir"], retention_days,
+                           keep_names=favorite_thumbnail_names(conn))
+    config_path = config.get("_config_path")
+    last_zone_mtime = zone_files_mtime(config_path) if config_path else None
+    if config.get("_zones_source") == "local":
+        print("info: using local zone overrides ({})".format(
+            LOCAL_ZONES_FILENAME))
     merge_gap = timedelta(seconds=config.get("merge_gap_seconds", 60))
     cap = open_capture(config["rtsp_url"])
     print("info: connected to RTSP stream, starting detection")
@@ -407,6 +725,8 @@ def run(config):
         next_process_time = 0.0
         last_stats_time = time.monotonic()
         last_cleanup_mono = time.monotonic()
+        last_zone_check_mono = 0.0
+        last_digest_check_mono = 0.0
         processed_frames = 0
         stats_window_frames = 0
         while True:
@@ -515,8 +835,33 @@ def run(config):
                 stats_window_frames = 0
             if now_mono - last_cleanup_mono >= THUMBNAIL_CLEANUP_INTERVAL_SECONDS:
                 cleanup_old_thumbnails(
-                    config["thumbnail_dir"], retention_days)
+                    config["thumbnail_dir"], retention_days,
+                    keep_names=favorite_thumbnail_names(conn))
                 last_cleanup_mono = now_mono
+            if (config_path is not None
+                    and now_mono - last_zone_check_mono
+                    >= ZONE_RELOAD_CHECK_SECONDS):
+                last_zone_check_mono = now_mono
+                current_mtime = zone_files_mtime(config_path)
+                if current_mtime != last_zone_mtime:
+                    last_zone_mtime = current_mtime
+                    if reload_zones(config):
+                        zones = {name: tuple(rect)
+                                 for name, rect in config["zones"].items()}
+                        print("info: reloaded zones from file"
+                              " (source={})".format(
+                                  config.get("_zones_source", "default")))
+                    else:
+                        print("warning: zone reload failed,"
+                              " keeping previous zones", file=sys.stderr)
+            if now_mono - last_digest_check_mono >= DIGEST_CHECK_SECONDS:
+                last_digest_check_mono = now_mono
+                try:
+                    maybe_send_digest(
+                        conn, config, datetime.now(timezone.utc))
+                except Exception as exc:
+                    print("warning: morning digest check failed: {}".format(
+                        exc), file=sys.stderr)
     except KeyboardInterrupt:
         pass
     finally:

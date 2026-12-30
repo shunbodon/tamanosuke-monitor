@@ -22,6 +22,10 @@ ZONE_DISPLAY_NAMES = {
 # /tune で編集できるゾーン。whole は全画面固定で変更しない。
 TUNEABLE_ZONES = ["wheel", "house_entrance", "water", "food", "toilet", "bath"]
 
+# ゾーン配置のローカル設定ファイル名。Git管理外 (pullで上書き・競合しない)。
+# 形式は {"zones": {name: [x, y, w, h], ...}} で、config.json の zones に上書き統合する。
+LOCAL_ZONES_FILENAME = "zones.local.json"
+
 DEFAULT_VIEW_URL = "http://shunbopi:8889/cam/"
 DEFAULT_RTSP_URL = "rtsp://localhost:8554/cam"
 
@@ -50,31 +54,67 @@ def config_path() -> Path:
     return detector_dir() / "config.json"
 
 
+def local_zones_path() -> Path:
+    """ローカルゾーン設定のパス。config.json と同じディレクトリに置く。"""
+    return config_path().parent / LOCAL_ZONES_FILENAME
+
+
+def has_local_zones() -> bool:
+    try:
+        return local_zones_path().is_file()
+    except OSError:
+        return False
+
+
+def load_local_zones() -> dict:
+    """zones.local.json の zones を返す。無効・不在なら空 dict。"""
+    try:
+        with open(local_zones_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    zones = data.get("zones") if isinstance(data, dict) else None
+    if not isinstance(zones, dict):
+        return {}
+    cleaned = {}
+    for name, rect in zones.items():
+        if (isinstance(rect, (list, tuple)) and len(rect) == 4
+                and all(isinstance(v, (int, float)) for v in rect)):
+            cleaned[name] = [float(v) for v in rect]
+    return cleaned
+
+
 def load_config() -> dict:
+    """config.json を既定値として読み、ローカルゾーンがあれば上書き統合する。"""
     with open(config_path(), encoding="utf-8") as f:
-        return json.load(f)
+        config = json.load(f)
+    local = load_local_zones()
+    if local:
+        merged = dict(config.get("zones", {}))
+        merged.update(local)
+        config["zones"] = merged
+    return config
 
 
 def save_zones(zones: dict) -> dict:
-    """config.json の zones のうち調整対象だけ更新して全文を返す。
+    """調整対象ゾーンを zones.local.json (Git管理外) に保存し、統合後全文を返す。
 
-    whole や未知のゾーン、その他の設定値はそのまま残す。
-    detector への自動反映はしない (再起動は手動)。
+    config.json は既定値として変更しない。whole や未知のゾーンは保存しない
+    (既定値のまま使う)。detector はファイル変更を検知して自動で読み直す。
     """
-    path = config_path()
-    with open(path, encoding="utf-8") as f:
-        config = json.load(f)
-    current = dict(config.get("zones", {}))
+    cleaned = {}
     for name in TUNEABLE_ZONES:
         if name in zones:
-            current[name] = zones[name]
-    config["zones"] = current
-    tmp = path.with_suffix(".json.tmp")
+            rect = zones[name]
+            cleaned[name] = [float(v) for v in rect]
+    path = local_zones_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
+        json.dump({"zones": cleaned}, f, ensure_ascii=False, indent=2)
         f.write("\n")
     os.replace(tmp, path)
-    return config
+    return load_config()
 
 
 def _resolve_under(base: Path, value: str) -> Path:
@@ -146,6 +186,30 @@ def open_db(config: dict) -> sqlite3.Connection:
     return conn
 
 
+def open_db_writable(config: dict, timeout: float = 10.0) -> sqlite3.Connection:
+    """お気に入り・削除など書き込み用に開く。detector と競合しうるため待つ。"""
+    conn = sqlite3.connect(str(db_path(config)), timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def has_favorite_column(conn: sqlite3.Connection) -> bool:
+    try:
+        columns = conn.execute("PRAGMA table_info(events)").fetchall()
+    except sqlite3.Error:
+        return False
+    return any(column["name"] == "favorite" for column in columns)
+
+
+def ensure_favorite_column(conn: sqlite3.Connection) -> None:
+    """events に favorite 列が無ければ追加する (既存DBへの安全な移行)。"""
+    if has_favorite_column(conn):
+        return
+    conn.execute(
+        "ALTER TABLE events ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
+    conn.commit()
+
+
 def jst_day_utc_range(day: str):
     """JSTの日付 (YYYY-MM-DD) を events 検索用のUTC範囲に変換する。
 
@@ -162,21 +226,47 @@ def jst_day_utc_range(day: str):
     return since, until
 
 
-def _time_filter(since: str | None, until: str | None):
-    clause = ""
+EVENT_COLUMNS = ("id", "started_at", "ended_at", "zone", "score",
+                   "centroid_x", "centroid_y", "thumbnail_path")
+
+
+def _event_select_columns(conn: sqlite3.Connection) -> str:
+    """favorite 列の有無に応じた SELECT 句。無いDBでも動く。"""
+    columns = list(EVENT_COLUMNS)
+    if has_favorite_column(conn):
+        columns.append("favorite")
+    return "SELECT " + ", ".join(columns)
+
+
+def _row_with_favorite(row: sqlite3.Row) -> dict:
+    data = dict(row)
+    data.setdefault("favorite", 0)
+    return data
+
+
+def _event_filter(since: str | None, until: str | None, favorites_only: bool,
+                  favorite_available: bool):
+    conditions: list = []
     params: list = []
     if since is not None:
-        clause += " WHERE started_at >= ?"
+        conditions.append("started_at >= ?")
         params.append(since)
     if until is not None:
-        clause += " AND" if clause else " WHERE"
-        clause += " started_at < ?"
+        conditions.append("started_at < ?")
         params.append(until)
+    if favorites_only and favorite_available:
+        conditions.append("favorite = 1")
+    clause = " WHERE " + " AND ".join(conditions) if conditions else ""
     return clause, params
 
 
-def count_events(conn: sqlite3.Connection, since=None, until=None) -> int:
-    clause, params = _time_filter(since, until)
+def count_events(conn: sqlite3.Connection, since=None, until=None,
+                 favorites_only: bool = False) -> int:
+    favorite_available = has_favorite_column(conn)
+    if favorites_only and not favorite_available:
+        return 0
+    clause, params = _event_filter(since, until, favorites_only,
+                                   favorite_available)
     (count,) = conn.execute(
         "SELECT COUNT(*) FROM events" + clause, params
     ).fetchone()
@@ -184,29 +274,55 @@ def count_events(conn: sqlite3.Connection, since=None, until=None) -> int:
 
 
 def list_events(conn: sqlite3.Connection, sort="new", limit=50, offset=0,
-               since=None, until=None):
+               since=None, until=None, favorites_only: bool = False):
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
+    favorite_available = has_favorite_column(conn)
+    if favorites_only and not favorite_available:
+        return []
     if sort == SORT_SCORE:
         order = "ORDER BY score DESC, id DESC"
     else:
         order = "ORDER BY id DESC"
-    clause, params = _time_filter(since, until)
+    clause, params = _event_filter(since, until, favorites_only,
+                                   favorite_available)
     return conn.execute(
-        "SELECT id, started_at, ended_at, zone, score,"
-        " centroid_x, centroid_y, thumbnail_path"
-        " FROM events{} {} LIMIT ? OFFSET ?".format(clause, order),
+        _event_select_columns(conn)
+        + " FROM events{} {} LIMIT ? OFFSET ?".format(clause, order),
         (*params, limit, offset),
     ).fetchall()
 
 
 def get_event(conn: sqlite3.Connection, event_id: int):
     return conn.execute(
-        "SELECT id, started_at, ended_at, zone, score,"
-        " centroid_x, centroid_y, thumbnail_path"
-        " FROM events WHERE id = ?",
+        _event_select_columns(conn) + " FROM events WHERE id = ?",
         (event_id,),
     ).fetchone()
+
+
+def set_favorite(conn: sqlite3.Connection, event_id: int,
+                 favorite: bool) -> dict | None:
+    """お気に入りを切り替えて更新後の行を返す。無ければ None。"""
+    ensure_favorite_column(conn)
+    conn.execute("UPDATE events SET favorite = ? WHERE id = ?",
+                 (1 if favorite else 0, int(event_id)))
+    conn.commit()
+    row = get_event(conn, int(event_id))
+    return _row_with_favorite(row) if row is not None else None
+
+
+def delete_event_row(conn: sqlite3.Connection, event_id: int) -> dict | None:
+    """イベント行を削除し、削除した行を返す。無ければ None。
+
+    サムネイル・クリップキャッシュの実体削除は呼び出し側で行う。
+    """
+    row = get_event(conn, int(event_id))
+    if row is None:
+        return None
+    data = _row_with_favorite(row)
+    conn.execute("DELETE FROM events WHERE id = ?", (int(event_id),))
+    conn.commit()
+    return data
 
 
 def thumbnail_filename(thumbnail_path: str) -> str:

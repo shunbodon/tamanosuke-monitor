@@ -8,6 +8,31 @@
 
 現行 stream6 は legacy として維持する。新規開発は v2 構成で行う。
 
+## 更新（2026-12-31 その2）
+
+- ゾーン配置のpull対策: `/tune` の保存先を Git管理外の
+  `detector/zones.local.json` に分離。`git pull` で上書き・競合しない。
+  `config.json` は既定値として維持し、ローカルがあれば上書き統合する
+  （detector・Web UI 共通）。移行方法は「Pi 反映手順」を参照。
+- ゾーン適用の再起動不要化: detector がゾーンファイルの mtime を
+  5秒ごとに確認し、変更があれば自動で読み直す。
+  `/tune` 保存後の案内も「自動で適用されます」に更新。
+- ライブ映像: メイン画面の埋め込みに一本化（専用ページは作らない）。
+  ヘッダのリンクは `/#live` へ。画面復帰後の真っ暗対策として
+  visibilitychange/pageshow での再接続＋手動の再読み込みボタンを追加。
+- お気に入り＋手動削除: events に `favorite` 列を追加
+  （既存DBは起動時・更新時に自動移行）。一覧・詳細に ★ 切替と
+  🗑 削除ボタン（確認ダイアログ付き）。削除はDB行＋サムネイル＋
+  クリップキャッシュを消す。お気に入りはサムネイル自動削除（7日保持）
+  の対象外で、クリップキャッシュも自動では消さない。
+  一覧に「♥ お気に入りのみ」絞り込みあり。
+- 深夜LINE通知抑制＋朝まとめ: 即時通知は深夜0:00〜朝8:00（JST）は送らない
+  （`line.quiet_hours` で変更可能、昼間の条件は維持）。
+  朝8:00に前日20:00〜当日8:00のスコア上位3件をまとめ送信
+  （1日1回・二重送信防止、イベント無し日は `empty: skip/short` で選択）。
+  まとめの視聴リンクには `.env` の `APP_BASE_URL` を使う
+  （未設定なら `view_url` のみ）。
+
 ## 更新（2026-12-31）
 
 - Web UI: `/` をメイン画面化（ライブ映像の埋め込み＋直近イベント）。
@@ -43,18 +68,23 @@ FastAPI 製の閲覧・調整用 Web UI。Pi でも軽く動くよう依存は
 `fastapi` + `uvicorn` のみ。ポート 8000。
 
 - `/` メイン画面（ライブ映像の埋め込み＋直近10件のイベント。
-  映像が出ない場合はライブ映像ページへのリンクあり）
+  画面復帰時の再接続・手動の再読み込みボタン付き。
+  ヘッダの 📺 リンクもこの埋め込み（`/#live`）を指す）
 - `/events` 全体一覧（新しい順 / おすすめ順＝スコア降順、サムネイル付き。
-  日付絞り込み・ページ番号・最初/最終ボタン付き）
-- `/events/{id}` イベント詳細（JST表示・日本語ゾーン名・スコア）
+  日付絞り込み・ページ番号・最初/最終ボタン・お気に入りのみ絞り込み付き。
+  各カードに ★ 切替と 🗑 削除ボタン）
+- `/events/{id}` イベント詳細（JST表示・日本語ゾーン名・スコア・
+  お気に入り状態。お気に入り切替と削除ボタン付き）
 - `/events/{id}/clip` クリップ再生・ダウンロード
   （開始-10秒〜終了+10秒を `cam/*.mp4` から ffmpeg で切り出し、
   セグメント跨ぎ対応・キャッシュあり・Range対応）
-- `/tune` ゾーン調整（代表フレームにドラッグで矩形指定→ `config.json` 保存。
+- `/tune` ゾーン調整（代表フレームにドラッグで矩形指定→
+  `zones.local.json`（Git管理外）保存。
   対象: 回し車/おうちの入り口/お水/餌場/トイレ/お風呂。
-  保存後は detector 再起動が必要。自動再起動はしない）
-- ヘッダにライブ映像リンク（`http://shunbopi:8889/cam/`、
-  `config.json` の `view_url` で変更可能）
+  detector が自動で読み直すため再起動は不要）
+- 埋め込み映像のURLは `config.json` の `view_url` で変更可能
+  （デフォルト `http://shunbopi:8889/cam/`）
+- お気に入りのサムネイル・クリップキャッシュは自動削除の対象外
 
 ### 起動方法（開発）
 
@@ -72,30 +102,54 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ```sh
 cd ~/tamanosuke-monitor
-# detector/config.json を /tune 等で調整済みの場合は先に退避する
-# （pull 後に新ゾーン座標を手動マージ or /tune で再調整）
+# 1. 調整済みゾーンの退避（/tune 等で調整済みの場合のみ。今回だけ必要）
 cp detector/config.json /tmp/config.json.bak
+# 2. pull（zones.local.json はGit管理外なので今後は退避不要）
 git pull --ff-only
+# 3. 退避したゾーンを zones.local.json に移す（今回だけ。調整済みの場合のみ）
+python3 -c "import json;b=json.load(open('/tmp/config.json.bak'));json.dump({'zones':{k:v for k,v in b.get('zones',{}).items() if k!='whole'}},open('detector/zones.local.json','w'),ensure_ascii=False,indent=2)"
+cat detector/zones.local.json
+# 4. 依存・サービス反映（コード変更分のため両方再起動）
 python3 -m pip install --user -r app/requirements.txt
 sudo apt install -y ffmpeg
 sudo cp systemd/tamanosuke-app.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now tamanosuke-app
-# 新ゾーン (food/toilet/bath) を detector に反映するため再起動
-sudo systemctl restart tamanosuke-detector
+sudo systemctl restart tamanosuke-app tamanosuke-detector
 # → http://shunbopi:8000/
 ```
 
-- 状態確認: `systemctl status tamanosuke-app`
+- 移行の確認: `/tune` を開いて「現在のゾーン設定: ローカル」と出ればOK。
+  detector のログに `reloaded zones from file (source=local)` が出る。
+- 次回以降の pull は `git pull --ff-only` のみでよい
+  （ゾーンは `zones.local.json` にあるため上書き・競合しない）。
+  コード変更時は `sudo systemctl restart tamanosuke-app tamanosuke-detector`。
+- ゾーン保存後の detector 再起動は不要（自動で読み直す）。
+- 状態確認: `systemctl status tamanosuke-app tamanosuke-detector`
 - ログ: `journalctl -u tamanosuke-app -f`
   （ffmpeg 失敗時は stderr 要点が `tamanosuke.clips` の warning に出る）
 - 再起動: `sudo systemctl restart tamanosuke-app`
-- ゾーン保存後の detector 再起動:
-  `sudo systemctl restart tamanosuke-detector`
 - 既存の detector / MediaMTX の動作には影響しない
-  （events.db は読み取り専用で開く。設定変更はゾーン保存時のみ）。
+  （events.db は一覧表示では読み取り専用で開く。
+  書き込むのはお気に入り・削除操作と `/tune` のゾーン保存のみ）。
 - `/tune` で新ゾーンの矩形を実機映像に合わせて調整する
   （初期値は仮置き）。
+- 朝まとめの視聴リンクにイベント詳細URLを使う場合は `.env` に
+  `APP_BASE_URL=http://shunbopi:8000` を設定する（未設定なら
+  `view_url` のみ表示）。変更後は detector の再起動が必要。
+
+### 通知まわりの設定（config.json）
+
+- `line.quiet_hours`: 即時通知を送らない時間帯（JST）。
+  既定 `{"start": 0, "end": 8}`。`start == end` で抑制なし。
+  昼間の送信条件（15分以内2回以上・1時間クールダウン）は維持。
+- `morning_digest`: 朝まとめの設定。
+  - `enabled`（既定 true）、`send_hour`（既定 8、JSTの送信時刻）
+  - `evening_hour`（既定 20、前日何時からの分を対象にするか）
+  - `count`（既定 3、スコア上位から何件載せるか。1〜10）
+  - `empty`（既定 "skip"。"short" で短文を送る）
+  - 1日1回送信・二重送信防止（`digest_sends` テーブル）。
+    極端スコアは記録時点で除外済みのため対象外。
 
 ### 古いイベントの削除（prune）
 

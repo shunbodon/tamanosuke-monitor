@@ -34,6 +34,17 @@
   "line": {
     "window_minutes": 15,
     "min_detections": 2,
-    "cooldown_minutes": 60
+    "cooldown_minutes": 60,
+    "quiet_hours": {
+      "start": 0,
+      "end": 8
+    }
+  },
+  "morning_digest": {
+    "enabled": true,
+    "send_hour": 8,
+    "evening_hour": 20,
+    "count": 3,
+    "empty": "skip"
   }
 }

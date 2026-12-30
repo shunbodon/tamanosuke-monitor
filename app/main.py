@@ -5,7 +5,9 @@
 - /events/{id} : イベント詳細 + クリップ再生・ダウンロード
 - /events/{id}/clip : クリップ配信 (なければ生成してキャッシュ、Range対応)
 - /thumbnails/{name} : サムネイル配信
-- /tune : ゾーン調整 (ドラッグで矩形指定・config.json 保存)
+- /events/{id}/favorite : お気に入り切替 (POST)
+- /events/{id}/delete : イベント削除 (POST、DB・サムネイル・クリップ)
+- /tune : ゾーン調整 (ドラッグで矩形指定・zones.local.json 保存、自動適用)
 
 起動: python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 """
@@ -15,10 +17,10 @@ import logging
 import shutil
 import sqlite3
 import subprocess
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
 from . import clips
 from .clips import ClipError
@@ -28,18 +30,22 @@ from .store import (
     TUNEABLE_ZONES,
     clip_margins,
     count_events,
+    delete_event_row,
     event_thumbnail,
     format_jst,
     get_event,
+    has_local_zones,
     jst_day_utc_range,
     latest_thumbnail,
     list_events,
     load_config,
     open_db,
+    open_db_writable,
     parse_time,
     record_dir,
     resolve_thumbnail,
     save_zones,
+    set_favorite,
     thumbnail_media_type,
     view_url,
     zone_display_name,
@@ -79,6 +85,18 @@ footer { max-width: 760px; margin: 0 auto; padding: 0 12px 24px;
 .card { display: flex; gap: 12px; background: #fff; border-radius: 8px;
   padding: 10px; margin-bottom: 10px; text-decoration: none; color: inherit;
   border: 1px solid #e3dccf; align-items: center; }
+.card-main { display: flex; gap: 12px; align-items: center; flex: 1;
+  min-width: 0; text-decoration: none; color: inherit; }
+.card-actions { display: flex; flex-direction: column; gap: 6px;
+  flex-shrink: 0; }
+.icon-btn { border: 1px solid #c9bda9; background: #fff; border-radius: 8px;
+  font-size: 18px; padding: 4px 10px; cursor: pointer; line-height: 1.4; }
+.icon-btn.fav-on { color: #e6a817; border-color: #e6a817; background: #fff8e6; }
+.icon-btn.danger { color: #c0392b; }
+.detail-actions { display: flex; gap: 8px; margin: 12px 0; flex-wrap: wrap; }
+.live-head { display: flex; justify-content: space-between; align-items: center;
+  flex-wrap: wrap; gap: 8px; }
+.live-head h1 { margin: 8px 0; }
 .card img { width: 160px; height: 90px; object-fit: cover; border-radius: 6px;
   background: #222; flex-shrink: 0; }
 .no-thumb { width: 160px; height: 90px; border-radius: 6px; background: #ddd;
@@ -153,6 +171,8 @@ dl.facts dd { margin: 0 0 8px; font-size: 16px; }
 
 
 def layout(title: str, body: str, live_url: str) -> str:
+    # ライブ映像はメイン画面の埋め込みに一本化。ヘッダのリンクは /#live へ。
+    # live_url 引数は互換のため残している (埋め込み元URLは各画面で使う)。
     return (
         "<!DOCTYPE html>\n<html lang=\"ja\">\n<head>\n<meta charset=\"utf-8\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
@@ -161,11 +181,11 @@ def layout(title: str, body: str, live_url: str) -> str:
         "<header class=\"top\"><div class=\"top-inner\">"
         "<a class=\"brand\" href=\"/\">🐹 たまのすけ見守り</a>"
         "<nav><a href=\"/events\">一覧</a><a href=\"/tune\">ゾーン調整</a>"
-        "<a class=\"live\" href=\"" + html.escape(live_url, quote=True) + "\">"
+        "<a class=\"live\" href=\"/#live\">"
         "📺 ライブ映像</a></nav>"
         "</div></header>\n<main>\n" + body + "\n</main>\n"
         "<footer><p>録画・検知とは独立に動作します。"
-        "ゾーン保存後は detector の再起動が必要です (自動再起動はしません)。</p></footer>\n"
+        "ゾーン保存は detector が自動で読み直します (再起動は不要です)。</p></footer>\n"
         "</body>\n</html>"
     )
 
@@ -189,36 +209,123 @@ def _load_config_for_page():
         return None, "config.json を読めませんでした。"
 
 
-def event_card_html(config: dict, row: dict) -> str:
+def favorite_action_html(event_id: int, is_favorite: bool, next_url: str,
+                           big: bool = False) -> str:
+    """お気に入り切替フォーム。big=True は詳細画面用の大きなボタン。"""
+    if big:
+        label = "⭐ お気に入り解除" if is_favorite else "☆ お気に入りに追加"
+        cls = "btn secondary" if is_favorite else "btn"
+        return (
+            "<form method=\"post\" action=\"/events/{}/favorite\">"
+            "<input type=\"hidden\" name=\"value\" value=\"{}\">"
+            "<input type=\"hidden\" name=\"next\" value=\"{}\">"
+            "<button class=\"{}\" type=\"submit\">{}</button>"
+            "</form>"
+        ).format(event_id, 0 if is_favorite else 1,
+                 html.escape(next_url, quote=True), cls, label)
+    star = "★" if is_favorite else "☆"
+    cls = "icon-btn fav-on" if is_favorite else "icon-btn"
+    title = "お気に入り解除" if is_favorite else "お気に入りに追加"
+    return (
+        "<form method=\"post\" action=\"/events/{}/favorite\">"
+        "<input type=\"hidden\" name=\"value\" value=\"{}\">"
+        "<input type=\"hidden\" name=\"next\" value=\"{}\">"
+        "<button class=\"{}\" type=\"submit\" title=\"{}\">{}</button>"
+        "</form>"
+    ).format(event_id, 0 if is_favorite else 1,
+             html.escape(next_url, quote=True), cls, title, star)
+
+
+def delete_action_html(event_id: int, next_url: str, big: bool = False) -> str:
+    """削除フォーム。確認ダイアログ付き。big=True は詳細画面用。"""
+    confirm = ("このイベントを削除しますか？"
+               " (DB・サムネイル・クリップを削除)")
+    if big:
+        return (
+            "<form method=\"post\" action=\"/events/{}/delete\" "
+            "onsubmit=\"return confirm('{}');\">"
+            "<input type=\"hidden\" name=\"next\" value=\"{}\">"
+            "<button class=\"btn secondary\" type=\"submit\">"
+            "🗑 削除</button>"
+            "</form>"
+        ).format(event_id, confirm, html.escape(next_url, quote=True))
+    return (
+        "<form method=\"post\" action=\"/events/{}/delete\" "
+        "onsubmit=\"return confirm('{}');\">"
+        "<input type=\"hidden\" name=\"next\" value=\"{}\">"
+        "<button class=\"icon-btn danger\" type=\"submit\" "
+        "title=\"削除\">🗑</button>"
+        "</form>"
+    ).format(event_id, confirm, html.escape(next_url, quote=True))
+
+
+def event_card_html(config: dict, row: dict, next_url: str) -> str:
     thumb = event_thumbnail(config, row["thumbnail_path"])
     if thumb is not None:
         img = "<img src=\"/thumbnails/{}\" alt=\"サムネイル\" loading=\"lazy\">".format(
             quote(thumb.name))
     else:
         img = "<div class=\"no-thumb\">サムネイルなし<br>(保持期間切れ等)</div>"
+    event_id = int(row["id"])
+    is_favorite = bool(row.get("favorite", 0))
+    star = " ★" if is_favorite else ""
     return (
-        "<a class=\"card\" href=\"/events/{}\">".format(int(row["id"]))
+        "<div class=\"card\">"
+        "<a class=\"card-main\" href=\"/events/{}\">".format(event_id)
         + img
-        + "<div><div class=\"time\">{}</div>".format(
-            html.escape(format_jst(row["started_at"])))
+        + "<div><div class=\"time\">{}{}</div>".format(
+            html.escape(format_jst(row["started_at"])), star)
         + "<div class=\"meta\">{} ({})</div>".format(
             html.escape(zone_display_name(row["zone"])),
             html.escape(str(row["zone"])))
         + "<div class=\"score\">スコア {:.2f}</div>".format(float(row["score"]))
         + "</div></a>"
+        + "<div class=\"card-actions\">"
+        + favorite_action_html(event_id, is_favorite, next_url)
+        + delete_action_html(event_id, next_url)
+        + "</div></div>"
     )
+
+
+LIVE_JS = """
+(function() {
+  var frame = document.getElementById("liveFrame");
+  if (!frame) return;
+  var src = frame.getAttribute("data-src") || frame.src;
+  var hiddenAt = 0;
+  function reconnect() {
+    // 画面復帰後の真っ暗対策: iframe を張り直して再初期化する。
+    frame.src = "about:blank";
+    window.setTimeout(function() { frame.src = src; }, 150);
+  }
+  var reloadBtn = document.getElementById("liveReload");
+  if (reloadBtn) reloadBtn.addEventListener("click", reconnect);
+  document.addEventListener("visibilitychange", function() {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    // 短い切り替えでのちらつきを避け、5秒以上離れたら再接続する。
+    if (Date.now() - hiddenAt > 5000) reconnect();
+  });
+  window.addEventListener("pageshow", function(e) {
+    if (e.persisted) reconnect();
+  });
+})();
+"""
 
 
 def home_html(config: dict, rows, total: int) -> str:
     live = view_url(config)
     live_escaped = html.escape(live, quote=True)
     parts = [
-        "<h1>📺 ライブ映像</h1>",
+        "<div class=\"live-head\"><h1 id=\"live\">📺 ライブ映像</h1>"
+        "<button id=\"liveReload\" class=\"btn secondary\" type=\"button\">"
+        "↻ 再読み込み</button></div>",
         "<div class=\"live-frame\">"
-        "<iframe src=\"" + live_escaped + "\" title=\"ライブ映像\" "
+        "<iframe id=\"liveFrame\" src=\"" + live_escaped + "\" "
+        "data-src=\"" + live_escaped + "\" title=\"ライブ映像\" "
         "allow=\"autoplay; fullscreen\"></iframe></div>",
-        "<p class=\"live-fallback\">映像が出ない場合は "
-        "<a href=\"" + live_escaped + "\">ライブ映像ページを開く</a>。</p>",
+        "<p class=\"live-fallback\">映像が出ない場合は「再読み込み」を押すか、"
+        "<a href=\"" + live_escaped + "\">直接開く</a>。</p>",
+        "<script>\n" + LIVE_JS + "\n</script>",
         "<div class=\"section-head\"><h2>🕒 直近のイベント</h2>"
         "<a class=\"more\" href=\"/events\">全体一覧 → (全 {} 件)</a></div>".format(total),
     ]
@@ -228,7 +335,7 @@ def home_html(config: dict, rows, total: int) -> str:
             "detector が稼働しているか確認してください。</div>"
         )
     for row in rows:
-        parts.append(event_card_html(config, row))
+        parts.append(event_card_html(config, row, "/"))
     return layout("メイン", "\n".join(parts), live)
 
 
@@ -267,11 +374,14 @@ def index():
     return home_html(config, rows, total)
 
 
-def _events_url(sort: str, limit: int, page: int, day: str) -> str:
+def _events_url(sort: str, limit: int, page: int, day: str,
+                favorites_only: bool = False) -> str:
     url = "/events?sort={}&limit={}&page={}".format(
         quote(sort, safe=""), limit, page)
     if day:
         url += "&day=" + quote(day, safe="")
+    if favorites_only:
+        url += "&fav=1"
     return url
 
 
@@ -292,20 +402,23 @@ def _page_numbers(page: int, total_pages: int):
 
 
 def events_html(config: dict, rows, total: int, sort: str, limit: int,
-                page: int, day: str) -> str:
+                page: int, day: str, favorites_only: bool = False) -> str:
     live = view_url(config)
     total_pages = max(1, (total + limit - 1) // limit)
     page = max(1, min(page, total_pages))
     new_cls = "" if sort == SORT_SCORE else " class=\"current\""
     score_cls = " class=\"current\"" if sort == SORT_SCORE else ""
+    fav_cls = " class=\"current\"" if favorites_only else ""
     parts = [
         "<h1>イベント一覧</h1>",
         "<div class=\"toolbar\">",
         "<div class=\"sort\">",
         "<a href=\"{}\"{}>🕒 新しい順</a>".format(
-            _events_url("new", limit, 1, day), new_cls),
+            _events_url("new", limit, 1, day, favorites_only), new_cls),
         "<a href=\"{}\"{}>⭐ おすすめ順</a>".format(
-            _events_url(SORT_SCORE, limit, 1, day), score_cls),
+            _events_url(SORT_SCORE, limit, 1, day, favorites_only), score_cls),
+        "<a href=\"{}\"{}>♥ お気に入りのみ</a>".format(
+            _events_url(sort, limit, 1, day, not favorites_only), fav_cls),
         "</div>",
         "<div class=\"count\">全 {} 件 ({} / {} ページ)</div>".format(
             total, page, total_pages),
@@ -317,15 +430,22 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
         "<input type=\"hidden\" name=\"sort\" value=\"{}\">".format(
             html.escape(sort, quote=True)),
         "<input type=\"hidden\" name=\"limit\" value=\"{}\">".format(limit),
-        "<button class=\"btn\" type=\"submit\">絞り込む</button>",
     ]
+    if favorites_only:
+        parts.append("<input type=\"hidden\" name=\"fav\" value=\"1\">")
+    parts.append("<button class=\"btn\" type=\"submit\">絞り込む</button>")
     if day:
         parts.append(
             "<a class=\"clear\" href=\"{}\">クリア</a>".format(
-                _events_url(sort, limit, 1, "")))
+                _events_url(sort, limit, 1, "", favorites_only)))
     parts.append("</form>")
     if not rows and total == 0:
-        if day:
+        if favorites_only and not day:
+            parts.append(
+                "<div class=\"notice\">お気に入りはまだありません。"
+                "カードの ☆ から追加できます。</div>"
+            )
+        elif day:
             parts.append(
                 "<div class=\"notice\">この日のイベントはありません。</div>"
             )
@@ -334,16 +454,17 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
                 "<div class=\"notice\">まだイベントがありません。"
                 "detector が稼働しているか確認してください。</div>"
             )
+    self_url = _events_url(sort, limit, page, day, favorites_only)
     for row in rows:
-        parts.append(event_card_html(config, row))
+        parts.append(event_card_html(config, row, self_url))
     prev_link = ""
     if page > 1:
         prev_link = "<a href=\"{}\">← 前へ</a>".format(
-            _events_url(sort, limit, page - 1, day))
+            _events_url(sort, limit, page - 1, day, favorites_only))
     next_link = ""
     if page < total_pages:
         next_link = "<a href=\"{}\">次へ →</a>".format(
-            _events_url(sort, limit, page + 1, day))
+            _events_url(sort, limit, page + 1, day, favorites_only))
     if total_pages > 1:
         nums = []
         for number in _page_numbers(page, total_pages):
@@ -353,14 +474,16 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
                 nums.append("<span class=\"cur\">{}</span>".format(number))
             else:
                 nums.append("<a href=\"{}\">{}</a>".format(
-                    _events_url(sort, limit, number, day), number))
+                    _events_url(sort, limit, number, day, favorites_only),
+                    number))
         parts.append("<div class=\"pages\">"
                      "<a href=\"{}\" title=\"最初のページ\">⏮ 最初</a>".format(
-                         _events_url(sort, limit, 1, day))
+                         _events_url(sort, limit, 1, day, favorites_only))
                      + "".join(nums)
                      + "<a href=\"{}\" title=\"最終ページ\">最終 ⏭</a>"
                      "</div>".format(
-                         _events_url(sort, limit, total_pages, day)))
+                         _events_url(sort, limit, total_pages, day,
+                                     favorites_only)))
     if prev_link or next_link:
         parts.append("<div class=\"pager\"><span>{}</span><span>{}</span></div>".format(
             prev_link, next_link))
@@ -373,6 +496,7 @@ def events(
     limit: int = Query(50),
     page: int = Query(1),
     day: str = Query(""),
+    fav: int = Query(0),
     # 旧 /?offset= 互換: offset 指定時は対応ページを開く。
     offset: int = Query(0),
 ):
@@ -382,6 +506,7 @@ def events(
     if offset > 0 and page <= 1:
         page = offset // limit + 1
     page = max(1, page)
+    favorites_only = (fav == 1)
     day = (day or "").strip()
     since = until = None
     if day:
@@ -409,11 +534,13 @@ def events(
             status_code=500,
         )
     try:
-        total = count_events(conn, since, until)
+        total = count_events(conn, since, until,
+                             favorites_only=favorites_only)
         total_pages = max(1, (total + limit - 1) // limit)
         page = min(page, total_pages)
         rows = [dict(row) for row in list_events(
-            conn, sort, limit, (page - 1) * limit, since, until)]
+            conn, sort, limit, (page - 1) * limit, since, until,
+            favorites_only=favorites_only)]
     except (sqlite3.Error, ValueError):
         return HTMLResponse(
             error_page("イベント一覧", "イベントの読み込みに失敗しました。",
@@ -422,12 +549,15 @@ def events(
         )
     finally:
         conn.close()
-    return events_html(config, rows, total, sort, limit, page, day)
+    return events_html(config, rows, total, sort, limit, page, day,
+                       favorites_only)
 
 
 def detail_html(config: dict, row: dict) -> str:
     live = view_url(config)
     event_id = int(row["id"])
+    is_favorite = bool(row.get("favorite", 0))
+    self_url = "/events/{}".format(event_id)
     parts = ["<p><a class=\"back\" href=\"/events\">← 一覧に戻る</a></p>"]
     thumb = event_thumbnail(config, row["thumbnail_path"])
     if thumb is not None:
@@ -450,6 +580,7 @@ def detail_html(config: dict, row: dict) -> str:
         "<dt>継続</dt><dd>{}</dd>"
         "<dt>ゾーン</dt><dd>{} ({})</dd>"
         "<dt>スコア</dt><dd>{:.2f}</dd>"
+        "<dt>お気に入り</dt><dd>{}</dd>"
         "</dl>".format(
             html.escape(format_jst(row["started_at"])),
             html.escape(format_jst(row["ended_at"])),
@@ -457,7 +588,14 @@ def detail_html(config: dict, row: dict) -> str:
             html.escape(zone_display_name(row["zone"])),
             html.escape(str(row["zone"])),
             float(row["score"]),
+            "⭐ 登録済み (自動削除の対象外)" if is_favorite else "未登録",
         )
+    )
+    parts.append(
+        "<div class=\"detail-actions\">"
+        + favorite_action_html(event_id, is_favorite, self_url, big=True)
+        + delete_action_html(event_id, "/events", big=True)
+        + "</div>"
     )
     parts.append("<section class=\"clip\"><h2>🎬 クリップ</h2>")
     pre_seconds, post_seconds = clip_margins(config)
@@ -523,6 +661,97 @@ def event_detail(event_id: int):
             status_code=404,
         )
     return detail_html(config, dict(row))
+
+
+async def _form_fields(request: Request) -> dict:
+    """URLエンコードのフォームボディを dict で返す (依存追加なしで読む)。"""
+    try:
+        body = (await request.body()).decode("utf-8", "replace")
+    except (OSError, ValueError, UnicodeError):
+        return {}
+    return {key: values[-1]
+            for key, values in parse_qs(body, keep_blank_values=True).items()}
+
+
+def _safe_next(value: str, default: str) -> str:
+    """開リダイレクト対策: アプリ内の相対パスのみ通す。"""
+    if (isinstance(value, str) and value.startswith("/")
+            and not value.startswith("//") and "\\" not in value
+            and "\n" not in value and "\r" not in value):
+        return value
+    return default
+
+
+def _delete_event_files(config: dict, row: dict, event_id: int) -> None:
+    """削除したイベントのサムネイル・クリップキャッシュ実体を消す。"""
+    try:
+        thumb = event_thumbnail(config, row.get("thumbnail_path") or "")
+    except (OSError, ValueError):
+        thumb = None
+    if thumb is not None:
+        try:
+            thumb.unlink()
+        except OSError:
+            pass
+    clip = clips.cached_clip_path(event_id)
+    for path in (clip, clip.with_name(clip.stem + ".tmp.mp4")):
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+    logger.info("deleted event #%d files", event_id)
+
+
+@app.post("/events/{event_id}/favorite")
+async def event_favorite(event_id: int, request: Request):
+    form = await _form_fields(request)
+    want = form.get("value", "1") == "1"
+    default_next = "/events/{}".format(int(event_id))
+    try:
+        config = load_config()
+    except (OSError, ValueError):
+        raise HTTPException(500, "config.json を読めませんでした。")
+    try:
+        conn = open_db_writable(config)
+        try:
+            updated = set_favorite(conn, event_id, want)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        raise HTTPException(500, "お気に入りの更新に失敗しました"
+                                 " (detector 書き込み中の可能性があります)。")
+    if updated is None:
+        raise HTTPException(404, "イベントが見つかりません。")
+    return RedirectResponse(_safe_next(form.get("next", ""), default_next),
+                            status_code=303)
+
+
+@app.post("/events/{event_id}/delete")
+async def event_delete(event_id: int, request: Request):
+    form = await _form_fields(request)
+    try:
+        config = load_config()
+    except (OSError, ValueError):
+        raise HTTPException(500, "config.json を読めませんでした。")
+    try:
+        conn = open_db_writable(config)
+        try:
+            deleted = delete_event_row(conn, event_id)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        raise HTTPException(500, "削除に失敗しました"
+                                 " (detector 書き込み中の可能性があります)。")
+    if deleted is None:
+        raise HTTPException(404, "イベントが見つかりません。")
+    _delete_event_files(config, deleted, int(event_id))
+    fallback = "/events"
+    # 削除済み詳細への next は一覧に逃がす。
+    chosen = _safe_next(form.get("next", ""), fallback)
+    if chosen.rstrip("/") == "/events/{}".format(int(event_id)):
+        chosen = fallback
+    return RedirectResponse(chosen, status_code=303)
 
 
 def _parse_range(range_header: str, size: int):
@@ -858,10 +1087,21 @@ def tune_html(config: dict) -> str:
         tabs.append(
             "<button type=\"button\" data-zone=\"{}\" style=\"color: {}\">"
             "{}</button>".format(zone_id, color, label))
+    try:
+        local_active = has_local_zones()
+    except OSError:
+        local_active = False
+    if local_active:
+        source_text = ("現在のゾーン設定: ローカル (zones.local.json)。"
+                       "保存すると detector が自動で読み直します。")
+    else:
+        source_text = ("現在のゾーン設定: 既定値 (config.json)。初回保存で "
+                       "zones.local.json (Git管理外) が作られます。")
     body = (
         "<h1>ゾーン調整</h1>\n"
         "<p class=\"hint\">画像の上でドラッグ (スマホはなぞる) すると、"
         "選択中のゾーンの矩形になります。お部屋 (whole) は全画面固定です。</p>\n"
+        "<div class=\"notice\">" + html.escape(source_text) + "</div>\n"
         "<div class=\"zone-tabs\">" + "".join(tabs) + "</div>\n"
         "<div class=\"frame-box\">"
         "<img id=\"frameImg\" src=\"/tune/frame\" alt=\"代表フレーム\">"
@@ -873,7 +1113,10 @@ def tune_html(config: dict) -> str:
         "</div>\n"
         "<ul id=\"zoneValues\" class=\"zone-values\"></ul>\n"
         "<p><button id=\"saveBtn\" class=\"btn\" type=\"button\">"
-        "💾 保存 (config.json)</button></p>\n"
+        "💾 保存 (zones.local.json)</button></p>\n"
+        "<p class=\"hint\">保存先は zones.local.json (Git管理外・"
+        "git pull で上書きされません)。detector が自動で読み直すため"
+        "再起動は不要です。</p>\n"
         "<div id=\"saveMsg\"></div>\n"
         "<noscript><div class=\"notice error\">ゾーン調整には JavaScript が必要です。"
         "</div></noscript>\n"
@@ -951,7 +1194,13 @@ def api_get_zones():
         config = load_config()
     except (OSError, ValueError):
         raise HTTPException(500, "config.json を読めませんでした。")
-    return {"zones": config.get("zones", {}), "tuneable": list(TUNEABLE_ZONES)}
+    try:
+        source = "local" if has_local_zones() else "default"
+    except OSError:
+        source = "default"
+    return {"zones": config.get("zones", {}),
+            "tuneable": list(TUNEABLE_ZONES),
+            "source": source}
 
 
 def _validate_rect(name: str, rect) -> list:
@@ -991,13 +1240,14 @@ async def api_update_zones(request: Request):
     except FileNotFoundError:
         raise HTTPException(500, "config.json が見つかりません。")
     except (OSError, ValueError):
-        raise HTTPException(500, "config.json の保存に失敗しました。")
+        raise HTTPException(500, "zones.local.json の保存に失敗しました。")
     return {
         "status": "ok",
         "zones": config.get("zones", {}),
-        "message": "保存しました。反映には detector の再起動が必要です"
-                   " (sudo systemctl restart tamanosuke-detector)。"
-                   "自動再起動はしていません。",
+        "source": "local",
+        "message": "保存しました (zones.local.json)。"
+                   "detector が自動で読み直して適用します"
+                   " (再起動は不要です)。",
     }
 
 

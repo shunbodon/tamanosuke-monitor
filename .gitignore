@@ -10,3 +10,5 @@ detector/events.db
 detector/thumbnails/
 app/clips/
 detector/config.json.tmp
+detector/zones.local.json
+detector/zones.local.json.tmp

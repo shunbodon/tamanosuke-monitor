@@ -8,6 +8,26 @@
 
 現行 stream6 は legacy として維持する。新規開発は v2 構成で行う。
 
+## 更新（2026-12-31 その4）
+
+- 温湿度センサー表示: DHT11 をカーネルドライバ方式（IIO）で読み取る。
+  配線は +→ピン1(3.3V) / S→ピン7(GPIO4) / -→ピン6(GND)。
+  Blinka 版は Segfault の経緯があるため使わない。
+  detector が60秒ごと（`sensor.interval_seconds` で変更可）に取得し、
+  `events.db` の `climate` テーブルに記録する。
+  センサーが読めない環境でもアプリ・detector は落ちず、案内表示になる。
+- メイン画面（`/`）の上部に現在の温度・湿度と取得時刻を表示。
+  読めない場合はその旨を表示し、更新が止まったらその旨も出す。
+- `/climate` に直近24時間の推移ページを追加（簡易グラフ＋一覧）。
+  ヘッダに 🌡 リンクあり。危険温度のしきい値を破線で重ねて表示する。
+- 危険温度LINE通知: 低温18.9℃以下・高温28.0℃以上で通知
+  （`sensor.low_temp` / `sensor.high_temp` で変更可）。
+  深夜0:00〜8:00の抑制の対象外で、深夜でも送る。
+  同じ警告は3時間（`sensor.resend_hours` で変更可）再送しない。
+  正常域に戻ったら復帰通知を1回送る。文面は柔らかく、現在の温度と
+  視聴リンク付き（`APP_BASE_URL` 設定時は推移ページのリンクも付く）。
+- Pi反映手順に dtoverlay の確認方法を追加（後述）。
+
 ## 更新（2026-12-31 その3）
 
 - ゾーンタグ記録: イベント中に重心が入ったゾーンを順序付き・重複なしで
@@ -80,9 +100,10 @@
 FastAPI 製の閲覧・調整用 Web UI。Pi でも軽く動くよう依存は
 `fastapi` + `uvicorn` のみ。ポート 8000。
 
-- `/` メイン画面（ライブ映像の埋め込み＋直近10件のイベント。
-  画面復帰時の再接続・手動の再読み込みボタン付き。
+- `/` メイン画面（上部に現在の温湿度＋取得時刻、ライブ映像の埋め込み＋
+  直近10件のイベント。画面復帰時の再接続・手動の再読み込みボタン付き。
   ヘッダの 📺 リンクもこの埋め込み（`/#live`）を指す）
+- `/climate` 温湿度の直近24時間推移（簡易グラフ＋一覧。ヘッダの 🌡 からも開ける）
 - `/events` 全体一覧（新しい順 / おすすめ順＝スコア降順、サムネイル付き。
   日付・ゾーン絞り込み・ページ番号・最初/最終ボタン・
   お気に入りのみ絞り込み付き。
@@ -159,12 +180,43 @@ ln -sf ~/tamanosuke-monitor/scripts/deploy.sh ~/deploy.sh
 - 朝まとめの視聴リンクにイベント詳細URLを使う場合は `.env` に
   `APP_BASE_URL=http://shunbopi:8000` を設定する（未設定なら
   `view_url` のみ表示）。変更後は detector の再起動が必要。
+  危険温度通知の推移ページリンクにも同じ値を使う。
+
+### 温湿度センサー（DHT11）の確認
+
+配線（確定済み）: +→ピン1(3.3V) / S→ピン7(GPIO4) / -→ピン6(GND)。
+読み取りはカーネルドライバ方式（Blinka は使わない）。
+
+```sh
+# 1. dtoverlay の確認。無ければ追記して再起動
+grep '^dtoverlay=dht11,gpiopin=4' /boot/firmware/config.txt \
+  || echo 'dtoverlay=dht11,gpiopin=4' | sudo tee -a /boot/firmware/config.txt
+# 追記した場合のみ再起動
+sudo reboot
+# 2. ドライバが出す値の確認（ミリ単位。25000 → 25.0℃ の意味）
+grep -H . /sys/bus/iio/devices/iio:device*/name
+cat /sys/bus/iio/devices/iio:device*/in_temp_input \
+    /sys/bus/iio/devices/iio:device*/in_humidityrelative_input
+# 3. アプリ表示の確認
+# → http://shunbopi:8000/ の上部に温度・湿度・取得時刻が出ればOK。
+#    出ない場合は detector のログを確認
+journalctl -u tamanosuke-detector --since '10 min ago' | grep -i climate
+```
+
+- `name` に `dht11` が無い、値ファイルが無い場合は配線・dtoverlay・
+  再起動のし忘れを疑う。センサーが読めなくてもアプリ・detector は
+  落ちず、案内表示とログ（`climate sensor unreadable`）になる。
+- `config.json` の `sensor` で取得間隔・しきい値・再送間隔を変えられる
+  （詳細は「通知まわりの設定」）。Pi 側で `config.json` を直接編集して
+  いると `~/deploy.sh` の pull が失敗することがある。その場合は差分を
+  退避してから pull し、`sensor` の項目を手で足して detector を再起動する。
 
 ### 通知まわりの設定（config.json）
 
 - `line.quiet_hours`: 即時通知を送らない時間帯（JST）。
   既定 `{"start": 0, "end": 8}`。`start == end` で抑制なし。
   昼間の送信条件（15分以内2回以上・1時間クールダウン）は維持。
+  危険温度通知はこの抑制の対象外（深夜でも送る）。
 - `morning_digest`: 朝まとめの設定。
   - `enabled`（既定 true）、`send_hour`（既定 8、JSTの送信時刻）
   - `evening_hour`（既定 20、前日何時からの分を対象にするか）
@@ -172,6 +224,13 @@ ln -sf ~/tamanosuke-monitor/scripts/deploy.sh ~/deploy.sh
   - `empty`（既定 "skip"。"short" で短文を送る）
   - 1日1回送信・二重送信防止（`digest_sends` テーブル）。
     極端スコアは記録時点で除外済みのため対象外。
+- `sensor`: 温湿度センサーと危険温度通知の設定。
+  - `enabled`（既定 true）、`interval_seconds`（既定 60。10秒未満は10秒扱い）
+  - `low_temp`（既定 18.9。この温度以下で低温通知）、
+    `high_temp`（既定 28.0。この温度以上で高温通知）
+  - `resend_hours`（既定 3。同じ警告の再送を抑える時間）
+  - 復帰通知は正常域に戻ったときに1回だけ送る。
+    送信記録は `climate_alerts` テーブル（二重送信防止用）。
 
 ### 古いイベントの削除（prune）
 

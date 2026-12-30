@@ -46,5 +46,12 @@
     "evening_hour": 20,
     "count": 3,
     "empty": "skip"
+  },
+  "sensor": {
+    "enabled": true,
+    "interval_seconds": 60,
+    "low_temp": 18.9,
+    "high_temp": 28.0,
+    "resend_hours": 3
   }
 }

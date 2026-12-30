@@ -60,6 +60,22 @@ RTSP ストリームから動きを検知してイベントとして記録・通
 - 閾値チューニング画面（Sprint 2 後半）
 - 夜間 IR 映像での誤検知率の測定と対策
 
+## 改善（2026-12-31 その4）
+
+1. **温湿度センサー取得**: DHT11 をカーネルドライバ方式（IIO）で読む。
+   `dtoverlay=dht11,gpiopin=4` の場合の
+   `/sys/bus/iio/devices/iio:device*/in_temp_input` と
+   `in_humidityrelative_input`（ミリ単位、1000で割る）を読む。
+   Blinka 版は Segfault の経緯があるため使わない。
+   `sensor.interval_seconds`（既定60）ごとに取得し、`climate` テーブルに
+   記録する。読めない環境でも warning を出すだけで落とさない。
+2. **危険温度LINE通知**: 低温（`sensor.low_temp` 以下、既定18.9℃）・
+   高温（`sensor.high_temp` 以上、既定28.0℃）で通知する。
+   `quiet_hours` の抑制対象外（深夜でも送る）。
+   同じ警告は `sensor.resend_hours`（既定3）の間は再送せず
+   （`climate_alerts` テーブルで管理）、正常域に戻ったら復帰通知を1回送る。
+   文面は柔らかく、現在の温度と視聴リンク付き。
+
 ## 改善（2026-12-31 その2）
 
 1. **ゾーンタグ記録**: イベント中に重心が入ったゾーンを順序付き・

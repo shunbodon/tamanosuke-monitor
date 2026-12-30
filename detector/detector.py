@@ -7,6 +7,7 @@ MediaMTX の RTSP ストリームから MOG2 背景差分で動きを検知し�
 """
 
 import argparse
+import glob
 import json
 import os
 import sqlite3
@@ -69,6 +70,18 @@ DEFAULT_QUIET_END_HOUR = 8
 DEFAULT_DIGEST_SEND_HOUR = 8
 DEFAULT_DIGEST_EVENING_HOUR = 20
 DEFAULT_DIGEST_COUNT = 3
+# 温湿度センサー (DHT11) の既定値。config の sensor で変更可能。
+# 低温: 18.9℃以下 (18℃台) で通知、高温: 28.0℃以上で通知。
+DEFAULT_SENSOR_INTERVAL_SECONDS = 60
+DEFAULT_SENSOR_LOW_TEMP = 18.9
+DEFAULT_SENSOR_HIGH_TEMP = 28.0
+DEFAULT_SENSOR_RESEND_HOURS = 3
+# DHT11 保護・負荷軽減のための取得間隔の下限 (秒)。
+SENSOR_MIN_INTERVAL_SECONDS = 10
+# 読み値の妥当性チェック用。DHT11 の公称 (0〜50℃/20〜90%) より広めに取り、
+# 明らかなゴミ値だけ捨てる。
+SENSOR_TEMP_RANGE = (-40.0, 80.0)
+SENSOR_HUMIDITY_RANGE = (0.0, 100.0)
 
 
 def _local_zones_path(config_path):
@@ -172,6 +185,29 @@ def init_db(db_path):
         """CREATE TABLE IF NOT EXISTS digest_sends (
             sent_date TEXT PRIMARY KEY,
             sent_at TEXT NOT NULL
+        )"""
+    )
+    # 温湿度センサー (DHT11) の履歴。detector が定期取得して記録する。
+    # measured_at はUTCのISO文字列。humidity は読めたときだけ入る。
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS climate (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            measured_at TEXT NOT NULL,
+            temperature REAL NOT NULL,
+            humidity REAL
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_climate_measured_at"
+        " ON climate (measured_at)"
+    )
+    # 危険温度通知の送信記録。kind は low / high / recover。
+    # 同じ警告の再送抑制と復帰通知の1回判定に使う。
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS climate_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sent_at TEXT NOT NULL,
+            kind TEXT NOT NULL
         )"""
     )
     # 既存DBへの安全な移行: favorite 列が無ければ追加する。
@@ -537,6 +573,284 @@ def maybe_send_digest(conn, config, now):
     return True
 
 
+def get_sensor_config(config):
+    """温湿度センサーの設定を正規化して返す。"""
+    raw = config.get("sensor", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    try:
+        interval = int(raw.get("interval_seconds",
+                               DEFAULT_SENSOR_INTERVAL_SECONDS))
+    except (TypeError, ValueError):
+        interval = DEFAULT_SENSOR_INTERVAL_SECONDS
+    try:
+        low_temp = float(raw.get("low_temp", DEFAULT_SENSOR_LOW_TEMP))
+    except (TypeError, ValueError):
+        low_temp = DEFAULT_SENSOR_LOW_TEMP
+    try:
+        high_temp = float(raw.get("high_temp", DEFAULT_SENSOR_HIGH_TEMP))
+    except (TypeError, ValueError):
+        high_temp = DEFAULT_SENSOR_HIGH_TEMP
+    try:
+        resend_hours = float(raw.get("resend_hours",
+                                     DEFAULT_SENSOR_RESEND_HOURS))
+    except (TypeError, ValueError):
+        resend_hours = DEFAULT_SENSOR_RESEND_HOURS
+    if resend_hours <= 0:
+        resend_hours = DEFAULT_SENSOR_RESEND_HOURS
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "interval_seconds": max(SENSOR_MIN_INTERVAL_SECONDS, interval),
+        "low_temp": low_temp,
+        "high_temp": high_temp,
+        "resend_hours": resend_hours,
+    }
+
+
+def _read_dht11_device(device_dir):
+    """1つのIIOデバイスから (温度, 湿度) を読む。だめなら None。"""
+    try:
+        with open(os.path.join(device_dir, "in_temp_input"),
+                  encoding="utf-8") as f:
+            temp_raw = f.read().strip()
+        with open(os.path.join(device_dir, "in_humidityrelative_input"),
+                  encoding="utf-8") as f:
+            hum_raw = f.read().strip()
+        temp = float(temp_raw) / 1000.0
+        humidity = float(hum_raw) / 1000.0
+    except (OSError, ValueError):
+        return None
+    temp_min, temp_max = SENSOR_TEMP_RANGE
+    hum_min, hum_max = SENSOR_HUMIDITY_RANGE
+    if not (temp_min <= temp <= temp_max
+            and hum_min <= humidity <= hum_max):
+        return None
+    return temp, humidity
+
+
+def _is_dht11_device(device_dir):
+    """IIOデバイス名に dht11 が含まれれば True。読めなければ False。"""
+    try:
+        with open(os.path.join(device_dir, "name"),
+                  encoding="utf-8") as f:
+            return "dht11" in f.read().lower()
+    except OSError:
+        return False
+
+
+def read_dht11_iio():
+    """カーネルの DHT11 IIO ドライバから (温度℃, 湿度%) を読む。
+
+    /boot/firmware/config.txt に dtoverlay=dht11,gpiopin=4 を書いた場合、
+    /sys/bus/iio/devices/iio:device*/in_temp_input と
+    in_humidityrelative_input にミリ単位で出る。値は1000で割る。
+    読めない環境 (配線なし・dtoverlay未設定・開発機) では None を返し、
+    呼び出し側は記録も通知もせず次の周期を待つ。
+    Blinka 版は Segfault の経緯があるため使わない。
+    """
+    try:
+        devices = sorted(glob.glob("/sys/bus/iio/devices/iio:device*"))
+    except OSError:
+        return None
+    # dht11 ドライバのデバイスを優先し、それ以外も候補にする。
+    devices.sort(key=lambda d: (not _is_dht11_device(d), d))
+    for device_dir in devices:
+        reading = _read_dht11_device(device_dir)
+        if reading is not None:
+            return reading
+    return None
+
+
+def record_climate(conn, measured_at, temperature, humidity=None):
+    conn.execute(
+        "INSERT INTO climate (measured_at, temperature, humidity)"
+        " VALUES (?, ?, ?)",
+        (measured_at, temperature, humidity),
+    )
+    conn.commit()
+
+
+def latest_climate_alert(conn, kind=None):
+    """最新の危険温度通知 (sent_at, kind) を返す。無ければ None。
+
+    kind を指定したらその種類の最新だけを見る。テーブル欠損などの
+    DBエラー時も None を返す (detector を落とさない)。
+    """
+    try:
+        if kind is None:
+            row = conn.execute(
+                "SELECT sent_at, kind FROM climate_alerts"
+                " ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT sent_at, kind FROM climate_alerts WHERE kind = ?"
+                " ORDER BY id DESC LIMIT 1",
+                (kind,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return row[0], row[1]
+
+
+def record_climate_alert(conn, sent_at, kind):
+    conn.execute(
+        "INSERT INTO climate_alerts (sent_at, kind) VALUES (?, ?)",
+        (sent_at, kind),
+    )
+    conn.commit()
+
+
+def _parse_alert_time(value):
+    moment = datetime.fromisoformat(value)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
+def format_climate_alert_message(condition, temperature, humidity,
+                                 view_url, app_base_url=""):
+    """危険温度の通知文を作る。condition は low / high。"""
+    temp_text = "{:.1f}℃".format(temperature)
+    hum_text = ""
+    if humidity is not None:
+        try:
+            hum_text = " (湿度 {:.0f}%)".format(float(humidity))
+        except (TypeError, ValueError):
+            hum_text = ""
+    if condition == "high":
+        lines = ["🥵 たまのすけのお部屋がちょっと暑いかも…",
+                 "今 {}{}だよ。涼しくしてあげてね🎐".format(
+                     temp_text, hum_text)]
+    else:
+        lines = ["🥶 たまのすけのお部屋がちょっと寒いかも…",
+                 "今 {}{}だよ。暖かくしてあげてね🍀".format(
+                     temp_text, hum_text)]
+    lines.append("📺 今の様子はこちら")
+    lines.append(view_url)
+    if app_base_url:
+        lines.append("🌡 温度の推移はこちら")
+        lines.append("{}/climate".format(app_base_url))
+    return "\n".join(lines)
+
+
+def format_climate_recover_message(temperature, humidity, view_url,
+                                   app_base_url=""):
+    """温度が正常域に戻ったときの通知文を作る。"""
+    temp_text = "{:.1f}℃".format(temperature)
+    hum_text = ""
+    if humidity is not None:
+        try:
+            hum_text = " (湿度 {:.0f}%)".format(float(humidity))
+        except (TypeError, ValueError):
+            hum_text = ""
+    lines = ["😊 たまのすけのお部屋の温度がもどったよ",
+             "今 {}{}だよ。ひと安心だね🍀".format(temp_text, hum_text),
+             "📺 今の様子はこちら",
+             view_url]
+    if app_base_url:
+        lines.append("🌡 温度の推移はこちら")
+        lines.append("{}/climate".format(app_base_url))
+    return "\n".join(lines)
+
+
+def maybe_send_climate_alert(conn, config, temperature, humidity, now):
+    """危険温度なら LINE 通知する。送信したら True。
+
+    低温 (low_temp 以下)・高温 (high_temp 以上) を判定する。
+    活動検知の深夜抑制 (quiet_hours) の対象外で、深夜でも送る。
+    同じ警告は resend_hours の間は再送しない。正常域に戻ったら
+    復帰通知を1回だけ送る。トークン未設定・送信失敗時は False。
+    """
+    sensor_cfg = get_sensor_config(config)
+    low_temp = sensor_cfg["low_temp"]
+    high_temp = sensor_cfg["high_temp"]
+    if low_temp >= high_temp:
+        return False
+    if temperature <= low_temp:
+        condition = "low"
+    elif temperature >= high_temp:
+        condition = "high"
+    else:
+        condition = "normal"
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+    if condition == "normal":
+        last = latest_climate_alert(conn)
+        if last is None or last[1] not in ("low", "high"):
+            return False
+        if not token:
+            return False
+        text = format_climate_recover_message(
+            temperature, humidity, get_view_url(config),
+            os.environ.get("APP_BASE_URL", "").rstrip("/"))
+        try:
+            send_line_broadcast(token, text)
+        except Exception as exc:
+            print("warning: climate recover notification failed: {}".format(
+                exc), file=sys.stderr)
+            return False
+        record_climate_alert(conn, now.isoformat(), "recover")
+        print("info: climate alert recovered"
+              " (temp={:.1f})".format(temperature))
+        return True
+    previous = latest_climate_alert(conn, condition)
+    if previous is not None:
+        try:
+            elapsed = now - _parse_alert_time(previous[0])
+        except ValueError:
+            elapsed = None
+        if (elapsed is not None
+                and elapsed < timedelta(hours=sensor_cfg["resend_hours"])):
+            return False
+    if not token:
+        return False
+    text = format_climate_alert_message(
+        condition, temperature, humidity, get_view_url(config),
+        os.environ.get("APP_BASE_URL", "").rstrip("/"))
+    try:
+        send_line_broadcast(token, text)
+    except Exception as exc:
+        print("warning: climate alert notification failed: {}".format(
+            exc), file=sys.stderr)
+        return False
+    record_climate_alert(conn, now.isoformat(), condition)
+    print("info: climate alert sent"
+          " (condition={} temp={:.1f})".format(condition, temperature))
+    return True
+
+
+def poll_climate_sensor(conn, config, now):
+    """温湿度を1回取得して記録・通知する。(温度, 湿度) か None を返す。
+
+    センサー無効・読み取り失敗時は記録も通知もしない。
+    読み取り失敗は warning を1行出すだけに留め、例外は出さない。
+    """
+    sensor_cfg = get_sensor_config(config)
+    if not sensor_cfg["enabled"]:
+        return None
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    try:
+        reading = read_dht11_iio()
+    except Exception as exc:
+        print("warning: climate sensor read failed: {}".format(exc),
+              file=sys.stderr)
+        return None
+    if reading is None:
+        print("warning: climate sensor unreadable"
+              " (wiring/dtoverlay/dht11 driver を確認してください)",
+              file=sys.stderr)
+        return None
+    temperature, humidity = reading
+    record_climate(conn, now.isoformat(), temperature, humidity)
+    maybe_send_climate_alert(conn, config, temperature, humidity, now)
+    return reading
+
+
 def extract_clip(record_dir, start, end, output_path, pre_seconds=10, post_seconds=10):
     """検知10秒前〜終了10秒後を常時録画セグメントからffmpegで切り出す。
 
@@ -787,6 +1101,7 @@ def run(config):
         last_cleanup_mono = time.monotonic()
         last_zone_check_mono = 0.0
         last_digest_check_mono = 0.0
+        last_sensor_check_mono = 0.0
         processed_frames = 0
         stats_window_frames = 0
         while True:
@@ -931,6 +1246,15 @@ def run(config):
                         conn, config, datetime.now(timezone.utc))
                 except Exception as exc:
                     print("warning: morning digest check failed: {}".format(
+                        exc), file=sys.stderr)
+            sensor_interval = get_sensor_config(config)["interval_seconds"]
+            if now_mono - last_sensor_check_mono >= sensor_interval:
+                last_sensor_check_mono = now_mono
+                try:
+                    poll_climate_sensor(
+                        conn, config, datetime.now(timezone.utc))
+                except Exception as exc:
+                    print("warning: climate sensor check failed: {}".format(
                         exc), file=sys.stderr)
     except KeyboardInterrupt:
         pass

@@ -163,6 +163,82 @@ def clip_margins(config: dict) -> tuple:
     )
 
 
+# 温湿度センサー設定の既定値 (detector/detector.py と同じ)。
+DEFAULT_SENSOR_INTERVAL_SECONDS = 60
+DEFAULT_SENSOR_LOW_TEMP = 18.9
+DEFAULT_SENSOR_HIGH_TEMP = 28.0
+
+# 履歴ページが1回に読む上限。60秒間隔の24時間分 (1440件) に余裕を持たせた。
+CLIMATE_HISTORY_LIMIT = 2000
+
+
+def sensor_interval_seconds(config: dict) -> int:
+    """温湿度の取得間隔 (秒)。不正なら既定の60秒。"""
+    raw = config.get("sensor", {})
+    if not isinstance(raw, dict):
+        return DEFAULT_SENSOR_INTERVAL_SECONDS
+    try:
+        interval = int(raw.get("interval_seconds",
+                               DEFAULT_SENSOR_INTERVAL_SECONDS))
+    except (TypeError, ValueError):
+        return DEFAULT_SENSOR_INTERVAL_SECONDS
+    return max(10, interval)
+
+
+def sensor_thresholds(config: dict) -> tuple:
+    """危険温度の (低温, 高温) しきい値。不正なら既定値。"""
+    raw = config.get("sensor", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    try:
+        low = float(raw.get("low_temp", DEFAULT_SENSOR_LOW_TEMP))
+    except (TypeError, ValueError):
+        low = DEFAULT_SENSOR_LOW_TEMP
+    try:
+        high = float(raw.get("high_temp", DEFAULT_SENSOR_HIGH_TEMP))
+    except (TypeError, ValueError):
+        high = DEFAULT_SENSOR_HIGH_TEMP
+    return low, high
+
+
+def latest_climate(conn: sqlite3.Connection):
+    """最新の温湿度行を dict で返す。無ければ None。
+
+    detector がまだ新テーブルを作っていないDBでも落ちないよう、
+    テーブル欠損などのDBエラー時は None を返す。
+    """
+    try:
+        row = conn.execute(
+            "SELECT measured_at, temperature, humidity FROM climate"
+            " ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row is not None else None
+
+
+def climate_history(conn: sqlite3.Connection, since_iso: str,
+                    limit: int = CLIMATE_HISTORY_LIMIT) -> list:
+    """since_iso 以降の温湿度行を古い順に dict のリストで返す。
+
+    テーブル欠損などのDBエラー時は空リストを返す。
+    """
+    try:
+        limit = max(1, min(int(limit), CLIMATE_HISTORY_LIMIT))
+    except (TypeError, ValueError):
+        limit = CLIMATE_HISTORY_LIMIT
+    try:
+        rows = conn.execute(
+            "SELECT measured_at, temperature, humidity FROM climate"
+            " WHERE measured_at >= ? ORDER BY measured_at ASC, id ASC"
+            " LIMIT ?",
+            (since_iso, limit),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [dict(row) for row in rows]
+
+
 def zone_display_name(zone: str) -> str:
     return ZONE_DISPLAY_NAMES.get(zone, zone)
 

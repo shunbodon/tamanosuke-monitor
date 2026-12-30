@@ -1,6 +1,7 @@
 """たまのすけ見守り Web UI。
 
-- / : メイン画面 (ライブ映像 + 直近イベント)
+- / : メイン画面 (温湿度 + ライブ映像 + 直近イベント)
+- /climate : 温湿度の24時間推移 (グラフ + 一覧)
 - /events : 全体一覧 (日付・ゾーン・お気に入り絞り込み、
   新しい順 / おすすめ順・ページング)
 - /events/{id} : イベント詳細 + クリップ再生・ダウンロード
@@ -18,6 +19,7 @@ import logging
 import shutil
 import sqlite3
 import subprocess
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -27,9 +29,11 @@ from . import clips
 from .clips import ClipError
 from .store import (
     DEFAULT_RTSP_URL,
+    JST,
     SORT_SCORE,
     TUNEABLE_ZONES,
     ZONE_FILTER_ORDER,
+    climate_history,
     clip_margins,
     count_events,
     delete_event_row,
@@ -39,6 +43,7 @@ from .store import (
     get_event,
     has_local_zones,
     jst_day_utc_range,
+    latest_climate,
     latest_thumbnail,
     list_events,
     load_config,
@@ -50,6 +55,8 @@ from .store import (
     resolve_thumbnail,
     row_tags,
     save_zones,
+    sensor_interval_seconds,
+    sensor_thresholds,
     set_favorite,
     thumbnail_media_type,
     view_url,
@@ -169,6 +176,20 @@ dl.facts dd { margin: 0 0 8px; font-size: 16px; }
 .zone-values { font-size: 13px; color: #555; padding-left: 20px; }
 .hint { font-size: 14px; color: #555; }
 .frame-placeholder { padding: 40px 16px; text-align: center; color: #ccc; }
+.climate { background: #fff; border: 1px solid #e3dccf; border-radius: 8px;
+  padding: 10px 14px; margin: 8px 0 12px; font-size: 15px; }
+.climate strong { font-size: 22px; }
+.climate-badge { font-size: 14px; }
+.climate-when { font-size: 13px; color: #888; }
+.climate a { color: #4a3728; }
+.climate-graph { width: 100%; height: auto; background: #fff;
+  border: 1px solid #e3dccf; border-radius: 8px; }
+table.climate-log { width: 100%; border-collapse: collapse; font-size: 14px;
+  background: #fff; margin-top: 12px; }
+table.climate-log th, table.climate-log td {
+  border: 1px solid #e3dccf; padding: 4px 8px; text-align: right; }
+table.climate-log th:first-child, table.climate-log td:first-child {
+  text-align: left; }
 @media (max-width: 520px) {
   .card img, .no-thumb { width: 120px; height: 68px; }
   nav a { margin-left: 8px; }
@@ -187,7 +208,8 @@ def layout(title: str, body: str, live_url: str) -> str:
         "<style>\n" + APP_CSS + "\n</style>\n</head>\n<body>\n"
         "<header class=\"top\"><div class=\"top-inner\">"
         "<a class=\"brand\" href=\"/\">🐹 たまのすけ見守り</a>"
-        "<nav><a href=\"/events\">一覧</a><a href=\"/tune\">ゾーン調整</a>"
+        "<nav><a href=\"/events\">一覧</a><a href=\"/climate\">🌡 温度</a>"
+        "<a href=\"/tune\">ゾーン調整</a>"
         "<a class=\"live\" href=\"/#live\">"
         "📺 ライブ映像</a></nav>"
         "</div></header>\n<main>\n" + body + "\n</main>\n"
@@ -325,10 +347,61 @@ LIVE_JS = """
 """
 
 
-def home_html(config: dict, rows, total: int) -> str:
+def climate_panel_html(config: dict, climate) -> str:
+    """メイン画面上部の温湿度パネル。読めない場合はその旨を表示する。"""
+    if not climate:
+        return (
+            "<div class=\"notice\">🌡 温湿度センサーのデータがありません。"
+            "detector が取得できていない可能性があります"
+            " (配線・dtoverlay の設定を確認してください)。</div>"
+        )
+    try:
+        temp = float(climate["temperature"])
+    except (TypeError, ValueError, KeyError):
+        return (
+            "<div class=\"notice\">🌡 温湿度センサーの値を"
+            "読めませんでした。</div>"
+        )
+    hum_text = ""
+    if climate.get("humidity") is not None:
+        try:
+            hum_text = "・湿度 {:.0f}%".format(float(climate["humidity"]))
+        except (TypeError, ValueError):
+            hum_text = ""
+    low, high = sensor_thresholds(config)
+    if temp <= low:
+        badge = "🥶 寒いかも"
+    elif temp >= high:
+        badge = "🥵 暑いかも"
+    else:
+        badge = "😊 快適"
+    try:
+        age = (datetime.now(timezone.utc)
+               - parse_time(climate["measured_at"])).total_seconds()
+        when = format_jst(climate["measured_at"])
+    except (TypeError, ValueError, KeyError):
+        age = None
+        when = "時刻不明"
+    stale_note = ""
+    stale_after = max(180, sensor_interval_seconds(config) * 3)
+    if age is not None and age > stale_after:
+        stale_note = "（更新が止まっています）"
+    return (
+        "<div class=\"climate\">🌡 お部屋の温度 "
+        "<strong>{:.1f}℃</strong>{} "
+        "<span class=\"climate-badge\">{}</span><br>".format(
+            temp, html.escape(hum_text), badge)
+        + "<span class=\"climate-when\">{} 現在{}</span> ".format(
+            html.escape(when), html.escape(stale_note))
+        + "<a href=\"/climate\">24時間の推移 →</a></div>"
+    )
+
+
+def home_html(config: dict, rows, total: int, climate=None) -> str:
     live = view_url(config)
     live_escaped = html.escape(live, quote=True)
     parts = [
+        climate_panel_html(config, climate),
         "<div class=\"live-head\"><h1 id=\"live\">📺 ライブ映像</h1>"
         "<button id=\"liveReload\" class=\"btn secondary\" type=\"button\">"
         "↻ 再読み込み</button></div>",
@@ -376,6 +449,8 @@ def index():
         total = count_events(conn)
         rows = [dict(row) for row in list_events(
             conn, "new", RECENT_EVENT_COUNT, 0)]
+        # 温湿度は読めなくてもメイン画面を落とさない (パネル側で案内表示)。
+        climate = latest_climate(conn)
     except (sqlite3.Error, ValueError):
         return HTMLResponse(
             error_page("メイン", "イベントの読み込みに失敗しました。",
@@ -384,7 +459,160 @@ def index():
         )
     finally:
         conn.close()
-    return home_html(config, rows, total)
+    return home_html(config, rows, total, climate)
+
+
+# 推移グラフに描く最大点数と一覧に載せる最新件数。
+CLIMATE_GRAPH_POINTS = 160
+CLIMATE_TABLE_ROWS = 48
+CLIMATE_WINDOW_HOURS = 24
+
+
+def climate_graph_svg(rows, low: float, high: float) -> str:
+    """直近24時間の温度推移を簡易SVGグラフにする。rows は古い順。
+
+    点が多いときは等間隔に間引く。描ける点が無ければ空文字。
+    値はすべて数値整形して埋めるためエスケープ不要。
+    """
+    samples = []
+    for row in rows:
+        try:
+            samples.append((parse_time(row["measured_at"]),
+                            float(row["temperature"])))
+        except (TypeError, ValueError, KeyError):
+            continue
+    if len(samples) > CLIMATE_GRAPH_POINTS:
+        stride = len(samples) / CLIMATE_GRAPH_POINTS
+        samples = [samples[int(index * stride)]
+                   for index in range(CLIMATE_GRAPH_POINTS)]
+    if not samples:
+        return ""
+    temps = [temp for _, temp in samples]
+    floor = min(min(temps), low)
+    ceil = max(max(temps), high)
+    if ceil - floor < 1.0:
+        middle = (ceil + floor) / 2
+        floor, ceil = middle - 0.5, middle + 0.5
+    width, height = 700, 220
+    pad_left, pad_right, pad_top, pad_bottom = 48, 12, 14, 26
+    plot_width = width - pad_left - pad_right
+    plot_height = height - pad_top - pad_bottom
+
+    def x_pos(index: int) -> float:
+        if len(samples) == 1:
+            return pad_left + plot_width / 2
+        return pad_left + plot_width * index / (len(samples) - 1)
+
+    def y_pos(temp: float) -> float:
+        return pad_top + plot_height * (1 - (temp - floor) / (ceil - floor))
+
+    out = ["<svg class=\"climate-graph\" viewBox=\"0 0 {} {}\""
+           " role=\"img\" aria-label=\"温度の推移グラフ\">".format(
+               width, height)]
+    for value in (floor, (floor + ceil) / 2, ceil):
+        y = y_pos(value)
+        out.append("<line x1=\"{}\" y1=\"{:.1f}\" x2=\"{}\" y2=\"{:.1f}\""
+                   " stroke=\"#e3dccf\"/>".format(
+                       pad_left, y, width - pad_right, y))
+        out.append("<text x=\"{}\" y=\"{:.1f}\" font-size=\"11\" fill=\"#888\""
+                   " text-anchor=\"end\">{:.1f}℃</text>".format(
+                       pad_left - 4, y + 4, value))
+    for value, color, label in ((low, "#2980db", "低温"),
+                                (high, "#c0392b", "高温")):
+        y = y_pos(value)
+        out.append("<line x1=\"{}\" y1=\"{:.1f}\" x2=\"{}\" y2=\"{:.1f}\""
+                   " stroke=\"{}\" stroke-dasharray=\"4 3\"/>".format(
+                       pad_left, y, width - pad_right, y, color))
+        out.append("<text x=\"{}\" y=\"{:.1f}\" font-size=\"11\" fill=\"{}\">"
+                   "{} {:.1f}</text>".format(
+                       pad_left + 4, y - 4, color, label, value))
+    points = " ".join("{:.1f},{:.1f}".format(x_pos(index), y_pos(temp))
+                      for index, (_, temp) in enumerate(samples))
+    out.append("<polyline points=\"{}\" fill=\"none\" stroke=\"#e67e22\""
+               " stroke-width=\"2\"/>".format(points))
+    label_indexes = sorted({0, len(samples) // 2, len(samples) - 1})
+    for index in label_indexes:
+        moment = samples[index][0].astimezone(JST).strftime("%H:%M")
+        out.append("<text x=\"{:.1f}\" y=\"{}\" font-size=\"11\" fill=\"#888\""
+                   " text-anchor=\"middle\">{}</text>".format(
+                       x_pos(index), height - 8, moment))
+    out.append("</svg>")
+    return "".join(out)
+
+
+def climate_html(config: dict, climate, rows) -> str:
+    live = view_url(config)
+    low, high = sensor_thresholds(config)
+    parts = [
+        "<h1>🌡 お部屋の温度</h1>",
+        climate_panel_html(config, climate),
+        "<h2>直近{}時間の推移 ({}件)</h2>".format(
+            CLIMATE_WINDOW_HOURS, len(rows)),
+    ]
+    graph = climate_graph_svg(rows, low, high)
+    if graph:
+        parts.append(graph)
+    else:
+        parts.append(
+            "<div class=\"notice\">直近{}時間の記録がありません。"
+            "detector が温湿度を取得できているか確認してください。</div>".format(
+                CLIMATE_WINDOW_HOURS))
+    if rows:
+        body = []
+        for row in list(reversed(rows))[:CLIMATE_TABLE_ROWS]:
+            try:
+                temp_text = "{:.1f}℃".format(float(row["temperature"]))
+            except (TypeError, ValueError, KeyError):
+                temp_text = "-"
+            hum_text = "-"
+            if row.get("humidity") is not None:
+                try:
+                    hum_text = "{:.0f}%".format(float(row["humidity"]))
+                except (TypeError, ValueError):
+                    hum_text = "-"
+            try:
+                when = format_jst(row["measured_at"])
+            except (TypeError, ValueError, KeyError):
+                when = "-"
+            body.append("<tr><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                html.escape(when), html.escape(temp_text),
+                html.escape(hum_text)))
+        parts.append(
+            "<table class=\"climate-log\">"
+            "<tr><th>時刻 (JST)</th><th>温度</th><th>湿度</th></tr>"
+            + "".join(body) + "</table>")
+    return layout("お部屋の温度", "\n".join(parts), live)
+
+
+@app.get("/climate", response_class=HTMLResponse)
+def climate():
+    config, err = _load_config_for_page()
+    if err is not None:
+        return HTMLResponse(
+            layout("お部屋の温度",
+                   "<div class=\"notice error\">" + html.escape(err) + "</div>",
+                   "http://shunbopi:8889/cam/"),
+            status_code=500,
+        )
+    try:
+        conn = open_db(config)
+    except sqlite3.Error:
+        return HTMLResponse(
+            error_page("お部屋の温度",
+                       "events.db を開けませんでした。"
+                       "detector が稼働しているか確認してください。",
+                       view_url(config)),
+            status_code=500,
+        )
+    try:
+        since = (datetime.now(timezone.utc)
+                 - timedelta(hours=CLIMATE_WINDOW_HOURS)).isoformat()
+        # テーブル欠損時は空リスト・None が返り、案内表示になる。
+        rows = climate_history(conn, since)
+        current = latest_climate(conn)
+    finally:
+        conn.close()
+    return climate_html(config, current, rows)
 
 
 def _events_url(sort: str, limit: int, page: int, day: str,

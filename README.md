@@ -8,6 +8,19 @@
 
 現行 stream6 は legacy として維持する。新規開発は v2 構成で行う。
 
+## 更新（2026-12-31 その3）
+
+- ゾーンタグ記録: イベント中に重心が入ったゾーンを順序付き・重複なしで
+  `events` の `tags` 列（JSON配列、wholeは除く）に記録する
+  （既存DBは起動時に自動移行。既存イベントはタグ空）。
+  代表ゾーン（`zone` 列）は従来通り維持。
+- `/events` にゾーン絞り込みを追加（回し車/おうちの入り口/お水/餌場/
+  トイレ/お風呂/お部屋）。代表ゾーン一致だけでなくタグに含むイベントも
+  ヒットする。日付絞り込み・ページング・おすすめ順・お気に入りのみと併用可。
+  一覧のカードと詳細にタグを日本語の経路表示（🗺 通ったところ: A→B）で表示。
+- LINE即時通知と朝まとめに「通ったところ」を反映（タグがある場合のみ）。
+- Pi反映の定型化: `~/deploy.sh` 一発で pull＋再起動（詳細は「Pi 反映手順」）。
+
 ## 更新（2026-12-31 その2）
 
 - ゾーン配置のpull対策: `/tune` の保存先を Git管理外の
@@ -71,10 +84,11 @@ FastAPI 製の閲覧・調整用 Web UI。Pi でも軽く動くよう依存は
   画面復帰時の再接続・手動の再読み込みボタン付き。
   ヘッダの 📺 リンクもこの埋め込み（`/#live`）を指す）
 - `/events` 全体一覧（新しい順 / おすすめ順＝スコア降順、サムネイル付き。
-  日付絞り込み・ページ番号・最初/最終ボタン・お気に入りのみ絞り込み付き。
-  各カードに ★ 切替と 🗑 削除ボタン）
-- `/events/{id}` イベント詳細（JST表示・日本語ゾーン名・スコア・
-  お気に入り状態。お気に入り切替と削除ボタン付き）
+  日付・ゾーン絞り込み・ページ番号・最初/最終ボタン・
+  お気に入りのみ絞り込み付き。
+  各カードに ★ 切替と 🗑 削除ボタン＋タグの経路表示）
+- `/events/{id}` イベント詳細（JST表示・日本語ゾーン名・通ったところ・
+  スコア・お気に入り状態。お気に入り切替と削除ボタン付き）
 - `/events/{id}/clip` クリップ再生・ダウンロード
   （開始-10秒〜終了+10秒を `cam/*.mp4` から ffmpeg で切り出し、
   セグメント跨ぎ対応・キャッシュあり・Range対応）
@@ -100,30 +114,38 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ### Pi 反映手順
 
+定型の反映は `~/deploy.sh` 一発（pull＋app/detector再起動＋起動確認）。
+
 ```sh
-cd ~/tamanosuke-monitor
-# 1. 調整済みゾーンの退避（/tune 等で調整済みの場合のみ。今回だけ必要）
-cp detector/config.json /tmp/config.json.bak
-# 2. pull（zones.local.json はGit管理外なので今後は退避不要）
-git pull --ff-only
-# 3. 退避したゾーンを zones.local.json に移す（今回だけ。調整済みの場合のみ）
-python3 -c "import json;b=json.load(open('/tmp/config.json.bak'));json.dump({'zones':{k:v for k,v in b.get('zones',{}).items() if k!='whole'}},open('detector/zones.local.json','w'),ensure_ascii=False,indent=2)"
-cat detector/zones.local.json
-# 4. 依存・サービス反映（コード変更分のため両方再起動）
-python3 -m pip install --user -r app/requirements.txt
-sudo apt install -y ffmpeg
-sudo cp systemd/tamanosuke-app.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now tamanosuke-app
-sudo systemctl restart tamanosuke-app tamanosuke-detector
+# 初回だけ: リポジトリの deploy.sh を ~/deploy.sh に配置（シンボリックリンク）
+ln -sf ~/tamanosuke-monitor/scripts/deploy.sh ~/deploy.sh
+# 以降の更新はこれだけ
+~/deploy.sh
 # → http://shunbopi:8000/
 ```
 
-- 移行の確認: `/tune` を開いて「現在のゾーン設定: ローカル」と出ればOK。
-  detector のログに `reloaded zones from file (source=local)` が出る。
-- 次回以降の pull は `git pull --ff-only` のみでよい
-  （ゾーンは `zones.local.json` にあるため上書き・競合しない）。
-  コード変更時は `sudo systemctl restart tamanosuke-app tamanosuke-detector`。
+- `~/deploy.sh` の中身は `git pull --ff-only` と
+  `sudo systemctl restart tamanosuke-app tamanosuke-detector` と起動確認。
+  pull が失敗したら再起動せず終了する（force pull はしない）。
+- ゾーンは `zones.local.json`（Git管理外）のため pull で上書き・競合しない。
+  移行済みの確認: `/tune` を開いて「現在のゾーン設定: ローカル」と出ればOK。
+- `systemd/*.service` の定義を変えた更新の場合のみ、別途手動で反映する。
+  今回は定義変更なしのため不要。
+  ```sh
+  cd ~/tamanosuke-monitor
+  sudo cp systemd/tamanosuke-*.service /etc/systemd/system/
+  sudo systemctl daemon-reload
+  sudo systemctl restart tamanosuke-app tamanosuke-detector
+  ```
+- 初回構築時（依存・サービス未導入時）のみ、別途以下が必要。
+  ```sh
+  cd ~/tamanosuke-monitor
+  python3 -m pip install --user -r app/requirements.txt
+  sudo apt install -y ffmpeg
+  sudo cp systemd/tamanosuke-*.service /etc/systemd/system/
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now tamanosuke-app tamanosuke-detector
+  ```
 - ゾーン保存後の detector 再起動は不要（自動で読み直す）。
 - 状態確認: `systemctl status tamanosuke-app tamanosuke-detector`
 - ログ: `journalctl -u tamanosuke-app -f`

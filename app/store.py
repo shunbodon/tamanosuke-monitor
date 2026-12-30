@@ -22,6 +22,10 @@ ZONE_DISPLAY_NAMES = {
 # /tune で編集できるゾーン。whole は全画面固定で変更しない。
 TUNEABLE_ZONES = ["wheel", "house_entrance", "water", "food", "toilet", "bath"]
 
+# /events のゾーン絞り込みの選択肢 (表示順)。
+ZONE_FILTER_ORDER = ["wheel", "house_entrance", "water", "food", "toilet",
+                     "bath", "whole"]
+
 # ゾーン配置のローカル設定ファイル名。Git管理外 (pullで上書き・競合しない)。
 # 形式は {"zones": {name: [x, y, w, h], ...}} で、config.json の zones に上書き統合する。
 LOCAL_ZONES_FILENAME = "zones.local.json"
@@ -163,6 +167,42 @@ def zone_display_name(zone: str) -> str:
     return ZONE_DISPLAY_NAMES.get(zone, zone)
 
 
+def normalize_zone_filter(zone) -> str:
+    """ゾーン絞り込み値を正規化する。不正・空なら空文字 (絞り込みなし)。"""
+    if isinstance(zone, str) and zone in ZONE_DISPLAY_NAMES:
+        return zone
+    return ""
+
+
+def parse_tags(value) -> list:
+    """tags列の値をゾーン名リストで返す。JSON配列・リスト以外は空リスト。"""
+    if isinstance(value, (list, tuple)):
+        return [str(name) for name in value]
+    if not value:
+        return []
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [str(name) for name in data]
+
+
+def format_tags_ja(tags) -> str:
+    """タグを日本語の経路表示 (A→B→C) にする。空なら空文字。"""
+    return "→".join(zone_display_name(name) for name in parse_tags(tags))
+
+
+def row_tags(row) -> list:
+    """イベント行からタグのリストを返す。tags 列が無くても動く。"""
+    try:
+        value = row["tags"]
+    except (KeyError, IndexError):
+        return []
+    return parse_tags(value)
+
+
 def parse_time(value: str) -> datetime:
     moment = datetime.fromisoformat(value)
     if moment.tzinfo is None:
@@ -201,6 +241,14 @@ def has_favorite_column(conn: sqlite3.Connection) -> bool:
     return any(column["name"] == "favorite" for column in columns)
 
 
+def has_tags_column(conn: sqlite3.Connection) -> bool:
+    try:
+        columns = conn.execute("PRAGMA table_info(events)").fetchall()
+    except sqlite3.Error:
+        return False
+    return any(column["name"] == "tags" for column in columns)
+
+
 def ensure_favorite_column(conn: sqlite3.Connection) -> None:
     """events に favorite 列が無ければ追加する (既存DBへの安全な移行)。"""
     if has_favorite_column(conn):
@@ -231,21 +279,32 @@ EVENT_COLUMNS = ("id", "started_at", "ended_at", "zone", "score",
 
 
 def _event_select_columns(conn: sqlite3.Connection) -> str:
-    """favorite 列の有無に応じた SELECT 句。無いDBでも動く。"""
+    """favorite/tags 列の有無に応じた SELECT 句。無いDBでも動く。"""
     columns = list(EVENT_COLUMNS)
     if has_favorite_column(conn):
         columns.append("favorite")
+    if has_tags_column(conn):
+        columns.append("tags")
     return "SELECT " + ", ".join(columns)
 
 
-def _row_with_favorite(row: sqlite3.Row) -> dict:
+def _row_with_defaults(row: sqlite3.Row) -> dict:
     data = dict(row)
     data.setdefault("favorite", 0)
+    data.setdefault("tags", "[]")
     return data
 
 
+def _like_escape(value: str) -> str:
+    """LIKE パターンの特殊文字を ESCAPE '\' 用に逃がす。"""
+    return (value.replace("\\", "\\\\")
+                 .replace("%", "\\%")
+                 .replace("_", "\\_"))
+
+
 def _event_filter(since: str | None, until: str | None, favorites_only: bool,
-                  favorite_available: bool):
+                  favorite_available: bool, zone: str = "",
+                  tags_available: bool = False):
     conditions: list = []
     params: list = []
     if since is not None:
@@ -256,17 +315,29 @@ def _event_filter(since: str | None, until: str | None, favorites_only: bool,
         params.append(until)
     if favorites_only and favorite_available:
         conditions.append("favorite = 1")
+    if zone:
+        if tags_available:
+            # 代表ゾーン一致に加え、タグに含むイベントもヒットさせる。
+            # tags は JSON 配列 ("[\"wheel\", ...]") のため引用符付きで探す。
+            conditions.append("(zone = ? OR tags LIKE ? ESCAPE '\\')")
+            params.append(zone)
+            params.append('%"{}"%'.format(_like_escape(zone)))
+        else:
+            conditions.append("zone = ?")
+            params.append(zone)
     clause = " WHERE " + " AND ".join(conditions) if conditions else ""
     return clause, params
 
 
 def count_events(conn: sqlite3.Connection, since=None, until=None,
-                 favorites_only: bool = False) -> int:
+                 favorites_only: bool = False, zone: str = "") -> int:
     favorite_available = has_favorite_column(conn)
     if favorites_only and not favorite_available:
         return 0
+    zone = normalize_zone_filter(zone)
+    tags_available = has_tags_column(conn) if zone else False
     clause, params = _event_filter(since, until, favorites_only,
-                                   favorite_available)
+                                   favorite_available, zone, tags_available)
     (count,) = conn.execute(
         "SELECT COUNT(*) FROM events" + clause, params
     ).fetchone()
@@ -274,18 +345,21 @@ def count_events(conn: sqlite3.Connection, since=None, until=None,
 
 
 def list_events(conn: sqlite3.Connection, sort="new", limit=50, offset=0,
-               since=None, until=None, favorites_only: bool = False):
+               since=None, until=None, favorites_only: bool = False,
+               zone: str = ""):
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
     favorite_available = has_favorite_column(conn)
     if favorites_only and not favorite_available:
         return []
+    zone = normalize_zone_filter(zone)
+    tags_available = has_tags_column(conn) if zone else False
     if sort == SORT_SCORE:
         order = "ORDER BY score DESC, id DESC"
     else:
         order = "ORDER BY id DESC"
     clause, params = _event_filter(since, until, favorites_only,
-                                   favorite_available)
+                                   favorite_available, zone, tags_available)
     return conn.execute(
         _event_select_columns(conn)
         + " FROM events{} {} LIMIT ? OFFSET ?".format(clause, order),
@@ -308,7 +382,7 @@ def set_favorite(conn: sqlite3.Connection, event_id: int,
                  (1 if favorite else 0, int(event_id)))
     conn.commit()
     row = get_event(conn, int(event_id))
-    return _row_with_favorite(row) if row is not None else None
+    return _row_with_defaults(row) if row is not None else None
 
 
 def delete_event_row(conn: sqlite3.Connection, event_id: int) -> dict | None:
@@ -319,7 +393,7 @@ def delete_event_row(conn: sqlite3.Connection, event_id: int) -> dict | None:
     row = get_event(conn, int(event_id))
     if row is None:
         return None
-    data = _row_with_favorite(row)
+    data = _row_with_defaults(row)
     conn.execute("DELETE FROM events WHERE id = ?", (int(event_id),))
     conn.commit()
     return data

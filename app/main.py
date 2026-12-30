@@ -1,7 +1,8 @@
 """たまのすけ見守り Web UI。
 
 - / : メイン画面 (ライブ映像 + 直近イベント)
-- /events : 全体一覧 (日付絞り込み・新しい順 / おすすめ順・ページング)
+- /events : 全体一覧 (日付・ゾーン・お気に入り絞り込み、
+  新しい順 / おすすめ順・ページング)
 - /events/{id} : イベント詳細 + クリップ再生・ダウンロード
 - /events/{id}/clip : クリップ配信 (なければ生成してキャッシュ、Range対応)
 - /thumbnails/{name} : サムネイル配信
@@ -28,22 +29,26 @@ from .store import (
     DEFAULT_RTSP_URL,
     SORT_SCORE,
     TUNEABLE_ZONES,
+    ZONE_FILTER_ORDER,
     clip_margins,
     count_events,
     delete_event_row,
     event_thumbnail,
     format_jst,
+    format_tags_ja,
     get_event,
     has_local_zones,
     jst_day_utc_range,
     latest_thumbnail,
     list_events,
     load_config,
+    normalize_zone_filter,
     open_db,
     open_db_writable,
     parse_time,
     record_dir,
     resolve_thumbnail,
+    row_tags,
     save_zones,
     set_favorite,
     thumbnail_media_type,
@@ -127,6 +132,8 @@ footer { max-width: 760px; margin: 0 auto; padding: 0 12px 24px;
   padding: 8px 12px; margin: 8px 0 12px; font-size: 14px; }
 .filter input[type="date"] { font-size: 15px; padding: 6px 8px;
   border: 1px solid #c9bda9; border-radius: 8px; }
+.filter select { font-size: 15px; padding: 6px 8px;
+  border: 1px solid #c9bda9; border-radius: 8px; background: #fff; }
 .filter .btn { padding: 6px 14px; font-size: 14px; }
 .filter a.clear { color: #4a3728; }
 img.hero { width: 100%; border-radius: 8px; background: #222; }
@@ -269,6 +276,11 @@ def event_card_html(config: dict, row: dict, next_url: str) -> str:
     event_id = int(row["id"])
     is_favorite = bool(row.get("favorite", 0))
     star = " ★" if is_favorite else ""
+    tags = row_tags(row)
+    route_html = ""
+    if tags:
+        route_html = ("<div class=\"meta\">🗺 通ったところ: {}</div>".format(
+            html.escape(format_tags_ja(tags))))
     return (
         "<div class=\"card\">"
         "<a class=\"card-main\" href=\"/events/{}\">".format(event_id)
@@ -278,6 +290,7 @@ def event_card_html(config: dict, row: dict, next_url: str) -> str:
         + "<div class=\"meta\">{} ({})</div>".format(
             html.escape(zone_display_name(row["zone"])),
             html.escape(str(row["zone"])))
+        + route_html
         + "<div class=\"score\">スコア {:.2f}</div>".format(float(row["score"]))
         + "</div></a>"
         + "<div class=\"card-actions\">"
@@ -375,14 +388,28 @@ def index():
 
 
 def _events_url(sort: str, limit: int, page: int, day: str,
-                favorites_only: bool = False) -> str:
+                favorites_only: bool = False, zone: str = "") -> str:
     url = "/events?sort={}&limit={}&page={}".format(
         quote(sort, safe=""), limit, page)
     if day:
         url += "&day=" + quote(day, safe="")
     if favorites_only:
         url += "&fav=1"
+    if zone:
+        url += "&zone=" + quote(zone, safe="")
     return url
+
+
+def _zone_options_html(current: str) -> str:
+    """ゾーン絞り込みの <option> 群。current を選択状態にする。"""
+    options = ["<option value=\"\">すべて</option>"]
+    for zone_id in ZONE_FILTER_ORDER:
+        selected = " selected" if zone_id == current else ""
+        options.append(
+            "<option value=\"{}\"{}>{}</option>".format(
+                html.escape(zone_id, quote=True), selected,
+                html.escape(zone_display_name(zone_id))))
+    return "".join(options)
 
 
 def _page_numbers(page: int, total_pages: int):
@@ -402,7 +429,8 @@ def _page_numbers(page: int, total_pages: int):
 
 
 def events_html(config: dict, rows, total: int, sort: str, limit: int,
-                page: int, day: str, favorites_only: bool = False) -> str:
+                page: int, day: str, favorites_only: bool = False,
+                zone: str = "") -> str:
     live = view_url(config)
     total_pages = max(1, (total + limit - 1) // limit)
     page = max(1, min(page, total_pages))
@@ -414,11 +442,13 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
         "<div class=\"toolbar\">",
         "<div class=\"sort\">",
         "<a href=\"{}\"{}>🕒 新しい順</a>".format(
-            _events_url("new", limit, 1, day, favorites_only), new_cls),
+            _events_url("new", limit, 1, day, favorites_only, zone), new_cls),
         "<a href=\"{}\"{}>⭐ おすすめ順</a>".format(
-            _events_url(SORT_SCORE, limit, 1, day, favorites_only), score_cls),
+            _events_url(SORT_SCORE, limit, 1, day, favorites_only, zone),
+            score_cls),
         "<a href=\"{}\"{}>♥ お気に入りのみ</a>".format(
-            _events_url(sort, limit, 1, day, not favorites_only), fav_cls),
+            _events_url(sort, limit, 1, day, not favorites_only, zone),
+            fav_cls),
         "</div>",
         "<div class=\"count\">全 {} 件 ({} / {} ページ)</div>".format(
             total, page, total_pages),
@@ -427,6 +457,9 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
         "<label for=\"day\">📅 日付:</label>",
         "<input type=\"date\" id=\"day\" name=\"day\" value=\"{}\">".format(
             html.escape(day, quote=True)),
+        "<label for=\"zone\">🗺 ゾーン:</label>",
+        "<select id=\"zone\" name=\"zone\">"
+        + _zone_options_html(zone) + "</select>",
         "<input type=\"hidden\" name=\"sort\" value=\"{}\">".format(
             html.escape(sort, quote=True)),
         "<input type=\"hidden\" name=\"limit\" value=\"{}\">".format(limit),
@@ -434,37 +467,37 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
     if favorites_only:
         parts.append("<input type=\"hidden\" name=\"fav\" value=\"1\">")
     parts.append("<button class=\"btn\" type=\"submit\">絞り込む</button>")
-    if day:
+    if day or zone:
         parts.append(
             "<a class=\"clear\" href=\"{}\">クリア</a>".format(
-                _events_url(sort, limit, 1, "", favorites_only)))
+                _events_url(sort, limit, 1, "", favorites_only, "")))
     parts.append("</form>")
     if not rows and total == 0:
-        if favorites_only and not day:
+        if favorites_only and not day and not zone:
             parts.append(
                 "<div class=\"notice\">お気に入りはまだありません。"
                 "カードの ☆ から追加できます。</div>"
             )
-        elif day:
+        elif day or zone:
             parts.append(
-                "<div class=\"notice\">この日のイベントはありません。</div>"
+                "<div class=\"notice\">この条件のイベントはありません。</div>"
             )
         else:
             parts.append(
                 "<div class=\"notice\">まだイベントがありません。"
                 "detector が稼働しているか確認してください。</div>"
             )
-    self_url = _events_url(sort, limit, page, day, favorites_only)
+    self_url = _events_url(sort, limit, page, day, favorites_only, zone)
     for row in rows:
         parts.append(event_card_html(config, row, self_url))
     prev_link = ""
     if page > 1:
         prev_link = "<a href=\"{}\">← 前へ</a>".format(
-            _events_url(sort, limit, page - 1, day, favorites_only))
+            _events_url(sort, limit, page - 1, day, favorites_only, zone))
     next_link = ""
     if page < total_pages:
         next_link = "<a href=\"{}\">次へ →</a>".format(
-            _events_url(sort, limit, page + 1, day, favorites_only))
+            _events_url(sort, limit, page + 1, day, favorites_only, zone))
     if total_pages > 1:
         nums = []
         for number in _page_numbers(page, total_pages):
@@ -474,16 +507,18 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
                 nums.append("<span class=\"cur\">{}</span>".format(number))
             else:
                 nums.append("<a href=\"{}\">{}</a>".format(
-                    _events_url(sort, limit, number, day, favorites_only),
+                    _events_url(sort, limit, number, day, favorites_only,
+                                zone),
                     number))
         parts.append("<div class=\"pages\">"
                      "<a href=\"{}\" title=\"最初のページ\">⏮ 最初</a>".format(
-                         _events_url(sort, limit, 1, day, favorites_only))
+                         _events_url(sort, limit, 1, day, favorites_only,
+                                     zone))
                      + "".join(nums)
                      + "<a href=\"{}\" title=\"最終ページ\">最終 ⏭</a>"
                      "</div>".format(
                          _events_url(sort, limit, total_pages, day,
-                                     favorites_only)))
+                                     favorites_only, zone)))
     if prev_link or next_link:
         parts.append("<div class=\"pager\"><span>{}</span><span>{}</span></div>".format(
             prev_link, next_link))
@@ -497,6 +532,7 @@ def events(
     page: int = Query(1),
     day: str = Query(""),
     fav: int = Query(0),
+    zone: str = Query(""),
     # 旧 /?offset= 互換: offset 指定時は対応ページを開く。
     offset: int = Query(0),
 ):
@@ -507,6 +543,7 @@ def events(
         page = offset // limit + 1
     page = max(1, page)
     favorites_only = (fav == 1)
+    zone = normalize_zone_filter((zone or "").strip())
     day = (day or "").strip()
     since = until = None
     if day:
@@ -535,12 +572,12 @@ def events(
         )
     try:
         total = count_events(conn, since, until,
-                             favorites_only=favorites_only)
+                             favorites_only=favorites_only, zone=zone)
         total_pages = max(1, (total + limit - 1) // limit)
         page = min(page, total_pages)
         rows = [dict(row) for row in list_events(
             conn, sort, limit, (page - 1) * limit, since, until,
-            favorites_only=favorites_only)]
+            favorites_only=favorites_only, zone=zone)]
     except (sqlite3.Error, ValueError):
         return HTMLResponse(
             error_page("イベント一覧", "イベントの読み込みに失敗しました。",
@@ -550,7 +587,7 @@ def events(
     finally:
         conn.close()
     return events_html(config, rows, total, sort, limit, page, day,
-                       favorites_only)
+                       favorites_only, zone)
 
 
 def detail_html(config: dict, row: dict) -> str:
@@ -573,12 +610,14 @@ def detail_html(config: dict, row: dict) -> str:
         duration_text = "約 {} 秒".format(int(duration.total_seconds()))
     except ValueError:
         duration_text = "-"
+    route = format_tags_ja(row_tags(row)) or "-"
     parts.append(
         "<dl class=\"facts\">"
         "<dt>開始 (JST)</dt><dd>{}</dd>"
         "<dt>終了 (JST)</dt><dd>{}</dd>"
         "<dt>継続</dt><dd>{}</dd>"
         "<dt>ゾーン</dt><dd>{} ({})</dd>"
+        "<dt>通ったところ</dt><dd>{}</dd>"
         "<dt>スコア</dt><dd>{:.2f}</dd>"
         "<dt>お気に入り</dt><dd>{}</dd>"
         "</dl>".format(
@@ -587,6 +626,7 @@ def detail_html(config: dict, row: dict) -> str:
             html.escape(duration_text),
             html.escape(zone_display_name(row["zone"])),
             html.escape(str(row["zone"])),
+            html.escape(route),
             float(row["score"]),
             "⭐ 登録済み (自動削除の対象外)" if is_favorite else "未登録",
         )

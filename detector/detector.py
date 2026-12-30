@@ -158,7 +158,8 @@ def init_db(db_path):
             centroid_x REAL NOT NULL,
             centroid_y REAL NOT NULL,
             thumbnail_path TEXT NOT NULL,
-            favorite INTEGER NOT NULL DEFAULT 0
+            favorite INTEGER NOT NULL DEFAULT 0,
+            tags TEXT NOT NULL DEFAULT '[]'
         )"""
     )
     conn.execute(
@@ -179,6 +180,9 @@ def init_db(db_path):
     if "favorite" not in columns:
         conn.execute("ALTER TABLE events ADD COLUMN"
                      " favorite INTEGER NOT NULL DEFAULT 0")
+    if "tags" not in columns:
+        conn.execute("ALTER TABLE events ADD COLUMN"
+                     " tags TEXT NOT NULL DEFAULT '[]'")
     conn.commit()
     return conn
 
@@ -200,13 +204,15 @@ def favorite_thumbnail_names(conn):
     return names
 
 
-def record_event(conn, started_at, ended_at, zone, score, centroid, thumbnail_path):
+def record_event(conn, started_at, ended_at, zone, score, centroid,
+                 thumbnail_path, tags=None):
     cur = conn.execute(
         "INSERT INTO events (started_at, ended_at, zone, score,"
-        " centroid_x, centroid_y, thumbnail_path)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        " centroid_x, centroid_y, thumbnail_path, tags)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (started_at, ended_at, zone, score,
-         centroid[0], centroid[1], thumbnail_path),
+         centroid[0], centroid[1], thumbnail_path,
+         json.dumps(list(tags or []), ensure_ascii=False)),
     )
     conn.commit()
     return cur.lastrowid
@@ -224,6 +230,33 @@ def zone_of_point(zones, x, y):
         if name != "whole":
             return name
     return matched[0]
+
+
+def zones_of_point(zones, x, y):
+    """重心(x, y)が属するゾーン名をすべて返す (設定順)。"""
+    return [name for name, (zx, zy, zw, zh) in zones.items()
+            if zx <= x < zx + zw and zy <= y < zy + zh]
+
+
+def parse_tags(value):
+    """tags列の値をゾーン名リストで返す。JSON配列・リスト以外は空リスト。"""
+    if isinstance(value, (list, tuple)):
+        return [str(name) for name in value]
+    if not value:
+        return []
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [str(name) for name in data]
+
+
+def format_zone_route(tags):
+    """タグを日本語の経路表示 (A→B→C) にする。空なら空文字。"""
+    names = [ZONE_DISPLAY_NAMES.get(name, name) for name in parse_tags(tags)]
+    return "→".join(names)
 
 
 def should_notify(conn, line_cfg, now):
@@ -261,12 +294,14 @@ def is_extreme_score(config, score):
 def format_line_message(event, view_url):
     """たまのすけの活動を柔らかい文面で知らせる通知文を作る。"""
     zone_ja = ZONE_DISPLAY_NAMES.get(event["zone"], event["zone"])
-    return (
-        "🐹 たまのすけが{}でもぞもぞしてるよ✨\n"
-        "📺 今の様子はこちら\n"
-        "{}\n"
-        "（{}ごろ）"
-    ).format(zone_ja, view_url, event["started_at"])
+    lines = ["🐹 たまのすけが{}でもぞもぞしてるよ✨".format(zone_ja)]
+    route = format_zone_route(event.get("tags"))
+    if route:
+        lines.append("🗺 通ったところ: {}".format(route))
+    lines.append("📺 今の様子はこちら")
+    lines.append(view_url)
+    lines.append("（{}ごろ）".format(event["started_at"]))
+    return "\n".join(lines)
 
 
 def send_line_broadcast(token, text):
@@ -376,12 +411,21 @@ def pick_digest_events(conn, start_iso, end_iso, count):
     """対象期間のイベントをスコア上位から count 件返す。
 
     極端スコアの検知は記録時点で除外済みのため、ここでは除外しない。
+    tags 列があれば経路表示用に一緒に返す。
     """
     try:
+        columns = [row[1] for row in
+                   conn.execute("PRAGMA table_info(events)").fetchall()]
+    except sqlite3.Error:
+        return []
+    select = "id, started_at, zone, score"
+    if "tags" in columns:
+        select += ", tags"
+    try:
         return conn.execute(
-            "SELECT id, started_at, zone, score FROM events"
+            "SELECT {} FROM events"
             " WHERE started_at >= ? AND started_at < ?"
-            " ORDER BY score DESC, id DESC LIMIT ?",
+            " ORDER BY score DESC, id DESC LIMIT ?".format(select),
             (start_iso, end_iso, count),
         ).fetchall()
     except sqlite3.Error:
@@ -389,9 +433,11 @@ def pick_digest_events(conn, start_iso, end_iso, count):
 
 
 def format_digest_message(rows, view_url, app_base_url, date_label):
-    """朝まとめの通知文を作る。rows は (id, started_at, zone, score)。"""
+    """朝まとめの通知文を作る。rows は (id, started_at, zone, score[, tags])。"""
     lines = ["☀️ 昨晩のたまのすけまとめ ({})".format(date_label)]
-    for event_id, started_at, zone, _score in rows:
+    for row in rows:
+        event_id, started_at, zone = row[0], row[1], row[2]
+        tags = row[4] if len(row) > 4 else []
         try:
             moment = datetime.fromisoformat(started_at)
             if moment.tzinfo is None:
@@ -400,7 +446,13 @@ def format_digest_message(rows, view_url, app_base_url, date_label):
         except ValueError:
             time_text = "??:??"
         zone_ja = ZONE_DISPLAY_NAMES.get(zone, zone)
-        lines.append("・{} {} #{}".format(time_text, zone_ja, event_id))
+        extra = [name for name in parse_tags(tags) if name != zone]
+        suffix = ""
+        if extra:
+            suffix = "（→{}）".format("→".join(
+                ZONE_DISPLAY_NAMES.get(name, name) for name in extra))
+        lines.append("・{} {} #{}{}".format(
+            time_text, zone_ja, event_id, suffix))
         if app_base_url:
             lines.append("  {}/events/{}".format(app_base_url, event_id))
     if not app_base_url:
@@ -655,6 +707,7 @@ def run(config):
     event_score = 0.0
     event_centroid = (0.0, 0.0)
     event_frame = None
+    event_tags = []
     # 統合待ちイベント(検知が途切れたが merge_gap 以内は確定しない)。
     pending_start = None
     pending_end = None
@@ -662,11 +715,12 @@ def run(config):
     pending_score = 0.0
     pending_centroid = (0.0, 0.0)
     pending_frame = None
+    pending_tags = []
     prev_gray = None
     prev_centroid = None
     read_failures = 0
 
-    def write_event(start, end_time, zone, score, centroid, frame):
+    def write_event(start, end_time, zone, score, centroid, frame, tags):
         if is_extreme_score(config, score):
             # 極端スコアのイベントは明かりの変化として記録・保存・通知しない。
             # (通常はprocess_frameで棄却済み。ここは念のための最終関門)
@@ -683,6 +737,7 @@ def run(config):
             "zone": zone,
             "score": score,
             "centroid": centroid,
+            "tags": list(tags or []),
         }
         record_event(
             conn,
@@ -692,19 +747,23 @@ def run(config):
             event["score"],
             event["centroid"],
             thumbnail_path,
+            event["tags"],
         )
         maybe_notify(conn, config, event, end_time)
-        print("event: zone={} score={:.2f} {}".format(
-            event["zone"], event["score"], event["started_at"]))
+        print("event: zone={} score={:.2f} tags=[{}] {}".format(
+            event["zone"], event["score"], ",".join(event["tags"]),
+            event["started_at"]))
 
     def finalize_pending():
         nonlocal pending_start, pending_end, pending_zone
         nonlocal pending_score, pending_centroid, pending_frame
+        nonlocal pending_tags
         if pending_start is None:
             return
         write_event(
             pending_start, pending_end, pending_zone,
             pending_score, pending_centroid, pending_frame,
+            pending_tags,
         )
         pending_start = None
         pending_end = None
@@ -712,6 +771,7 @@ def run(config):
         pending_score = 0.0
         pending_centroid = (0.0, 0.0)
         pending_frame = None
+        pending_tags = []
 
     def expire_pending_if_needed(now):
         if pending_start is not None and now - pending_end > merge_gap:
@@ -783,12 +843,14 @@ def run(config):
                         event_score = pending_score
                         event_centroid = pending_centroid
                         event_frame = pending_frame
+                        event_tags = list(pending_tags)
                         pending_start = None
                         pending_end = None
                         pending_zone = None
                         pending_score = 0.0
                         pending_centroid = (0.0, 0.0)
                         pending_frame = None
+                        pending_tags = []
                         if score > event_score:
                             event_score = score
                             event_frame = frame.copy()
@@ -800,6 +862,7 @@ def run(config):
                         event_score = score
                         event_centroid = centroid
                         event_frame = frame.copy()
+                        event_tags = []
                         consecutive = 1
                 else:
                     event_score = max(event_score, score)
@@ -807,6 +870,12 @@ def run(config):
                     if score >= event_score:
                         event_frame = frame.copy()
                     consecutive += 1
+                # イベント中に重心が入ったゾーンを順序付き・重複なしで
+                # タグに記録する (whole は除く)。代表ゾーンは維持する。
+                for entered in zones_of_point(
+                        zones, centroid[0], centroid[1]):
+                    if entered != "whole" and entered not in event_tags:
+                        event_tags.append(entered)
                 prev_centroid = centroid
                 if consecutive == confirm_needed:
                     pass  # 確定: イベント継続中として終了待ち
@@ -819,6 +888,7 @@ def run(config):
                     pending_score = event_score
                     pending_centroid = event_centroid
                     pending_frame = event_frame
+                    pending_tags = list(event_tags)
                 consecutive = 0
                 prev_centroid = None
 
@@ -870,6 +940,7 @@ def run(config):
             write_event(
                 event_start, end_now, event_zone,
                 event_score, event_centroid, event_frame,
+                event_tags,
             )
         elif pending_start is not None:
             finalize_pending()

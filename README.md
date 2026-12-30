@@ -83,6 +83,10 @@
 - 古いイベント削除スクリプト `scripts/prune_events.py` を追加
   （`--dry-run` で件数確認、実行時は events.db をバックアップ）。
   使い方は後述。
+- Web UI: クリップのダウンロード名をイベント開始（JST）＋ゾーン入りに変更
+  （例 `tamanosuke_2026-12-31_0207_wheel.mp4`）。
+  再生は `inline`・ダウンロードは `attachment` で `Content-Disposition` を分け、
+  Range 対応の再生は維持。
 
 ## 更新（2026-12-30）
 
@@ -112,7 +116,9 @@ FastAPI 製の閲覧・調整用 Web UI。Pi でも軽く動くよう依存は
   スコア・お気に入り状態。お気に入り切替と削除ボタン付き）
 - `/events/{id}/clip` クリップ再生・ダウンロード
   （開始-10秒〜終了+10秒を `cam/*.mp4` から ffmpeg で切り出し、
-  セグメント跨ぎ対応・キャッシュあり・Range対応）
+  セグメント跨ぎ対応・キャッシュあり・Range対応。
+  ダウンロード名は `tamanosuke_YYYY-MM-DD_HHMM_ゾーン.mp4`
+  のようにイベント開始JST＋ゾーン入り）
 - `/tune` ゾーン調整（代表フレームにドラッグで矩形指定→
   `zones.local.json`（Git管理外）保存。
   対象: 回し車/おうちの入り口/お水/餌場/トイレ/お風呂。

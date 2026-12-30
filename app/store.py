@@ -293,6 +293,28 @@ def format_jst(value: str) -> str:
         return value
 
 
+CLIP_DOWNLOAD_PREFIX = "tamanosuke"
+_CLIP_ZONE_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def clip_download_filename(started_at: str, zone: str, event_id: int) -> str:
+    """ダウンロード用ファイル名。イベント開始(JST)とゾーンが分かる形式。
+
+    例: tamanosuke_2026-12-31_0207_wheel.mp4
+    開始時刻が読めない場合はイベントID入りの予備名を返す。
+    ゾーン名の安全でない文字は _ に置換する。
+    """
+    safe_zone = _CLIP_ZONE_SAFE_RE.sub("_", str(zone or "")).strip("._-")
+    if not safe_zone:
+        safe_zone = "event"
+    try:
+        stamp = parse_time(started_at).astimezone(JST).strftime(
+            "%Y-%m-%d_%H%M")
+    except (TypeError, ValueError):
+        return "{}_event_{}.mp4".format(CLIP_DOWNLOAD_PREFIX, int(event_id))
+    return "{}_{}_{}.mp4".format(CLIP_DOWNLOAD_PREFIX, stamp, safe_zone)
+
+
 def open_db(config: dict) -> sqlite3.Connection:
     # detector が書き込み中のため読み取り専用で開く。
     conn = sqlite3.connect(

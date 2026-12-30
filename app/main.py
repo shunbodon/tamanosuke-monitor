@@ -5,7 +5,8 @@
 - /events : 全体一覧 (日付・ゾーン・お気に入り絞り込み、
   新しい順 / おすすめ順・ページング)
 - /events/{id} : イベント詳細 + クリップ再生・ダウンロード
-- /events/{id}/clip : クリップ配信 (なければ生成してキャッシュ、Range対応)
+- /events/{id}/clip : クリップ配信 (なければ生成してキャッシュ、Range対応、
+  ダウンロードは開始JST+ゾーン入りのファイル名)
 - /thumbnails/{name} : サムネイル配信
 - /events/{id}/favorite : お気に入り切替 (POST)
 - /events/{id}/delete : イベント削除 (POST、DB・サムネイル・クリップ)
@@ -34,6 +35,7 @@ from .store import (
     TUNEABLE_ZONES,
     ZONE_FILTER_ORDER,
     climate_history,
+    clip_download_filename,
     clip_margins,
     count_events,
     delete_event_row,
@@ -888,11 +890,14 @@ def detail_html(config: dict, row: dict) -> str:
             "<div class=\"notice\">録画セグメント (cam/*.mp4) が見つかりません。"
             "MediaMTX の録画設定を確認してください。</div>")
     else:
+        clip_name = clip_download_filename(
+            row["started_at"], row["zone"], event_id)
         parts.append(
             "<video controls playsinline preload=\"metadata\" "
             "src=\"/events/{}/clip\"></video>".format(event_id)
-            + "<p><a class=\"btn\" href=\"/events/{}/clip?download=1\">"
-            "⬇ ダウンロード</a></p>".format(event_id))
+            + "<p><a class=\"btn\" href=\"/events/{}/clip?download=1\" "
+            "download=\"{}\">⬇ ダウンロード</a></p>".format(
+                event_id, html.escape(clip_name, quote=True)))
     parts.append("</section>")
     return layout("イベント #{}".format(event_id), "\n".join(parts), live)
 
@@ -1070,6 +1075,8 @@ def _clip_range_response(path, size: int, start: int, end: int) -> Response:
             "Content-Range": "bytes {}-{}/{}".format(start, end, size),
             "Content-Length": str(len(body)),
             "Accept-Ranges": "bytes",
+            # 再生用の部分応答。ダウンロードは attachment で別経路。
+            "Content-Disposition": "inline",
         },
     )
 
@@ -1096,12 +1103,15 @@ def event_clip(request: Request, event_id: int, download: int = Query(0)):
     except ClipError as exc:
         raise HTTPException(exc.status_code, str(exc))
     if download:
+        # ダウンロードはイベント開始(JST)+ゾーン入りの名前で保存させる。
+        filename = clip_download_filename(
+            row["started_at"], row["zone"], event_id)
         return FileResponse(
             str(path),
             media_type="video/mp4",
             headers={
                 "Content-Disposition":
-                    "attachment; filename=\"event_{}.mp4\"".format(event_id),
+                    "attachment; filename=\"{}\"".format(filename),
                 "Accept-Ranges": "bytes",
             },
         )
@@ -1132,7 +1142,8 @@ def event_clip(request: Request, event_id: int, download: int = Query(0)):
     return FileResponse(
         str(path),
         media_type="video/mp4",
-        headers={"Accept-Ranges": "bytes"},
+        # 再生はブラウザ表示 (inline)。ダウンロード側は attachment で分ける。
+        headers={"Accept-Ranges": "bytes", "Content-Disposition": "inline"},
     )
 
 

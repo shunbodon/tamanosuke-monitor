@@ -21,6 +21,21 @@ import numpy as np
 
 LINE_BROADCAST_URL = "https://api.line.me/v2/bot/message/broadcast"
 
+# 極端スコア除外のデフォルト閾値。スコアがこの値以上の検知は
+# 明かりの変化(照明・IR-CUT・AWBの揺れ)とみなし、イベント記録・
+# サムネイル保存・LINE通知の対象外にする。背景モデルの再学習は行う。
+# config の extreme_score_threshold で変更可能。
+DEFAULT_EXTREME_SCORE_THRESHOLD = 0.8
+# LINE通知文に載せる視聴リンクのデフォルト。config の view_url で変更可能。
+DEFAULT_VIEW_URL = "http://shunbopi:8889/cam/"
+# ゾーン名の日本語表示(通知文用)。未知のゾーンは英語名のまま表示する。
+ZONE_DISPLAY_NAMES = {
+    "whole": "お部屋",
+    "wheel": "回し車",
+    "house_entrance": "おうちの入り口",
+    "water": "お水",
+}
+
 # RTSP参加直後はキーフレーム前の不完全フレームでデコードエラーが起きるのが
 # 通常のため、読み取り失敗は即終了せず一定回数まで読み飛ばす。
 MAX_CONSECUTIVE_READ_FAILURES = 50
@@ -106,6 +121,32 @@ def should_notify(conn, line_cfg, now):
     return now - last >= timedelta(minutes=line_cfg["cooldown_minutes"])
 
 
+def get_extreme_threshold(config):
+    return config.get(
+        "extreme_score_threshold", DEFAULT_EXTREME_SCORE_THRESHOLD
+    )
+
+
+def get_view_url(config):
+    return config.get("view_url", DEFAULT_VIEW_URL)
+
+
+def is_extreme_score(config, score):
+    """スコアが極端(明かりの変化扱い)ならTrue。"""
+    return score >= get_extreme_threshold(config)
+
+
+def format_line_message(event, view_url):
+    """たまのすけの活動を柔らかい文面で知らせる通知文を作る。"""
+    zone_ja = ZONE_DISPLAY_NAMES.get(event["zone"], event["zone"])
+    return (
+        "🐹 たまのすけが{}でもぞもぞしてるよ✨\n"
+        "📺 今の様子はこちら\n"
+        "{}\n"
+        "（{}ごろ）"
+    ).format(zone_ja, view_url, event["started_at"])
+
+
 def send_line_broadcast(token, text):
     body = json.dumps({"messages": [{"type": "text", "text": text}]}).encode("utf-8")
     req = urllib.request.Request(
@@ -127,9 +168,7 @@ def maybe_notify(conn, config, event, now):
         return False
     if not should_notify(conn, config["line"], now):
         return False
-    text = "たまのすけ検知: ゾーン={} 時刻={}".format(
-        event["zone"], event["started_at"]
-    )
+    text = format_line_message(event, get_view_url(config))
     send_line_broadcast(token, text)
     conn.execute("INSERT INTO notifications (sent_at) VALUES (?)", (now.isoformat(),))
     conn.commit()
@@ -233,6 +272,11 @@ def process_frame(frame, back_sub, prev_gray, prev_centroid, config, width, heig
         return False, 0.0, None, None
     area, centroid = best
     score = min(1.0, area / th["max_area"])
+    if is_extreme_score(config, score):
+        # 極端な変化は明かりの変化とみなして検知を棄却する。
+        # 背景モデルは再学習する(IR-CUT切替の棄却と同様)。
+        back_sub.apply(frame, learningRate=1.0)
+        return False, 0.0, None, "extreme_score"
     return True, score, centroid, None
 
 
@@ -302,6 +346,13 @@ def run(config):
     read_failures = 0
 
     def write_event(start, end_time, zone, score, centroid, frame):
+        if is_extreme_score(config, score):
+            # 極端スコアのイベントは明かりの変化として記録・保存・通知しない。
+            # (通常はprocess_frameで棄却済み。ここは念のための最終関門)
+            print("info: skipped extreme-score event"
+                  " (light change): zone={} score={:.2f} {}".format(
+                      zone, score, start.isoformat()))
+            return
         thumbnail_path = save_thumbnail(
             frame, config["thumbnail_dir"], start
         )

@@ -8,6 +8,20 @@ paths:
     rpiCameraFPS: 30
     rpiCameraCodec: softwareH264
     rpiCameraBitrate: 2000000
+    # ホワイトバランス固定 (2026-12-30): IRモード突入後も映像が青⇔紫に揺れる
+    # (AWBのハンチング) ため、R/Bゲインを固定してAWBを無効化する。
+    # v1.23.0の公式デフォルト設定で rpiCameraAWB に manual は存在しない
+    # (auto/incandescent/tungsten/fluorescent/indoor/daylight/cloudy/custom のみ)。
+    # 公式コメント "can be used in place of rpiCameraAWB" に従いゲイン固定で対応する。
+    # 初期値 [1.0, 1.0] はRaspberry Pi公式ドキュメントのAWB無効化の例に倣った
+    # ニュートラル値。色味は実機映像を見て調整する。
+    # 戻し方: 下の1行を削除する (デフォルト [0, 0] = AWB自動に戻る)。
+    rpiCameraAWBGains: [1.0, 1.0]
+    # 露出は自動のまま (rpiCameraShutter / rpiCameraGain ともに0が自動)。
+    # 固定すると昼夜のどちらかで白飛び・黒つぶれするため入れない。
+    # 揺れが残る場合の例 (固定したいときだけ有効化。戻すときは両方0):
+    # rpiCameraShutter: 10000
+    # rpiCameraGain: 1.0
     record: yes
     recordPath: /home/shunbo/tamanosuke-monitor/%path/%Y-%m-%d_%H-%M-%S
     recordFormat: fmp4

@@ -21,6 +21,8 @@
   "thumbnail_dir": "thumbnails",
   "merge_gap_seconds": 60,
   "thumbnail_retention_days": 7,
+  "extreme_score_threshold": 0.8,
+  "view_url": "http://shunbopi:8889/cam/",
   "record_dir": "~/tamanosuke-monitor/cam",
   "clip": {
     "pre_seconds": 10,

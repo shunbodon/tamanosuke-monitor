@@ -73,7 +73,7 @@ DEFAULT_DIGEST_SEND_HOUR = 8
 DEFAULT_DIGEST_EVENING_HOUR = 20
 DEFAULT_DIGEST_COUNT = 3
 # 温湿度センサー (DHT11) の既定値。config の sensor で変更可能。
-# 安全側の生値基準を維持: 低温は 21.9℃以下・高温は 28.0℃以上で通知。
+# 危険温度の通知基準: 低温は 20.0℃以下・高温は 28.0℃以上で通知。
 # temp_offset はセンサー生値への補正 (補正後 = 生値 + offset)。
 # config.json の初期値は 0.0。朝の実測で補正前センサーとケージ横温度計の
 # 差がほぼ無くなったため補正を外し、閾値は生値基準のまま据え置いた
@@ -81,7 +81,7 @@ DEFAULT_DIGEST_COUNT = 3
 # 差が再び開いたら temp_offset に (温度計 - センサー生値) を設定し直す。
 # キーが無い旧設定では 0.0 (補正なし=従来通り) として動く。
 DEFAULT_SENSOR_INTERVAL_SECONDS = 60
-DEFAULT_SENSOR_LOW_TEMP = 21.9
+DEFAULT_SENSOR_LOW_TEMP = 20.0
 DEFAULT_SENSOR_HIGH_TEMP = 28.0
 DEFAULT_SENSOR_RESEND_HOURS = 3
 DEFAULT_SENSOR_TEMP_OFFSET = 0.0

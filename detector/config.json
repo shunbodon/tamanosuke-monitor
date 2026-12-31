@@ -51,7 +51,7 @@
   "sensor": {
     "enabled": true,
     "interval_seconds": 60,
-    "low_temp": 21.9,
+    "low_temp": 20.0,
     "high_temp": 28.0,
     "resend_hours": 3,
     "temp_offset": 0.0

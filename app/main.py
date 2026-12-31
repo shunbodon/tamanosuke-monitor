@@ -3,7 +3,7 @@
 - / : メイン画面 (温湿度 + ライブ映像 + 直近イベント)
 - /climate : 温湿度の24時間推移 (グラフ + 一覧)
 - /events : 全体一覧 (日付・ゾーン・お気に入り絞り込み、
-  新しい順 / おすすめ順・ページング)
+  新しい順 / おすすめ順・ページング・表示件数切替)
 - /events/{id} : イベント詳細 + クリップ再生・ダウンロード
 - /events/{id}/clip : クリップ配信 (なければ生成してキャッシュ、Range対応、
   ダウンロードは開始JST+ゾーン入りのファイル名)
@@ -71,6 +71,9 @@ logger = logging.getLogger("tamanosuke.app")
 
 # メイン画面に並べる直近イベントの件数。
 RECENT_EVENT_COUNT = 10
+# /events の1ページあたり表示件数の選択肢と初期値。不正値は初期値へ戻す。
+EVENTS_LIMIT_OPTIONS = (10, 50, 100)
+DEFAULT_EVENTS_LIMIT = 10
 # 日付入力のプレースホルダー用。実値はクエリから受ける。
 DATE_QUERY_PARAM = "day"
 
@@ -147,6 +150,10 @@ footer { max-width: 760px; margin: 0 auto; padding: 0 12px 24px;
   border: 1px solid #c9bda9; border-radius: 8px; background: #fff; }
 .filter .btn { padding: 6px 14px; font-size: 14px; }
 .filter a.clear { color: #4a3728; }
+.per-page { display: flex; gap: 6px; align-items: center; font-size: 14px;
+  color: #555; margin: 0; }
+.per-page select { font-size: 15px; padding: 6px 8px;
+  border: 1px solid #c9bda9; border-radius: 8px; background: #fff; }
 img.hero { width: 100%; border-radius: 8px; background: #222; }
 dl.facts { background: #fff; border: 1px solid #e3dccf; border-radius: 8px;
   padding: 10px 14px; }
@@ -649,6 +656,17 @@ def _zone_options_html(current: str) -> str:
     return "".join(options)
 
 
+def _limit_options_html(current: int) -> str:
+    """表示件数プルダウンの <option> 群。current を選択状態にする。"""
+    options = []
+    for value in EVENTS_LIMIT_OPTIONS:
+        selected = " selected" if value == current else ""
+        options.append(
+            "<option value=\"{}\"{}>{}件</option>".format(
+                value, selected, value))
+    return "".join(options)
+
+
 def _page_numbers(page: int, total_pages: int):
     """ページ番号表示用の番号リスト。間引き箇所は None (…表示)。"""
     if total_pages <= 9:
@@ -674,6 +692,9 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
     new_cls = "" if sort == SORT_SCORE else " class=\"current\""
     score_cls = " class=\"current\"" if sort == SORT_SCORE else ""
     fav_cls = " class=\"current\"" if favorites_only else ""
+    per_page_fav = ""
+    if favorites_only:
+        per_page_fav = "<input type=\"hidden\" name=\"fav\" value=\"1\">"
     parts = [
         "<h1>イベント一覧</h1>",
         "<div class=\"toolbar\">",
@@ -689,6 +710,20 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
         "</div>",
         "<div class=\"count\">全 {} 件 ({} / {} ページ)</div>".format(
             total, page, total_pages),
+        # 件数変更時は page を付けず1ページ目へ。絞り込みは hidden で維持する。
+        "<form class=\"per-page\" method=\"get\" action=\"/events\">",
+        "<label for=\"limit\">表示件数:</label>",
+        "<select id=\"limit\" name=\"limit\" onchange=\"this.form.submit()\">"
+        + _limit_options_html(limit) + "</select>",
+        "<input type=\"hidden\" name=\"sort\" value=\"{}\">".format(
+            html.escape(sort, quote=True)),
+        "<input type=\"hidden\" name=\"day\" value=\"{}\">".format(
+            html.escape(day, quote=True)),
+        "<input type=\"hidden\" name=\"zone\" value=\"{}\">".format(
+            html.escape(zone, quote=True)),
+        per_page_fav,
+        "<noscript><button class=\"btn\" type=\"submit\">変更</button></noscript>",
+        "</form>",
         "</div>",
         "<form class=\"filter\" method=\"get\" action=\"/events\">",
         "<label for=\"day\">📅 日付:</label>",
@@ -765,7 +800,7 @@ def events_html(config: dict, rows, total: int, sort: str, limit: int,
 @app.get("/events", response_class=HTMLResponse)
 def events(
     sort: str = Query("new"),
-    limit: int = Query(50),
+    limit: int = Query(DEFAULT_EVENTS_LIMIT),
     page: int = Query(1),
     day: str = Query(""),
     fav: int = Query(0),
@@ -775,7 +810,8 @@ def events(
 ):
     if sort not in ("new", SORT_SCORE):
         sort = "new"
-    limit = max(1, min(limit, 200))
+    if limit not in EVENTS_LIMIT_OPTIONS:
+        limit = DEFAULT_EVENTS_LIMIT
     if offset > 0 and page <= 1:
         page = offset // limit + 1
     page = max(1, page)

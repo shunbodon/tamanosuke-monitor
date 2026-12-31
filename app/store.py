@@ -171,7 +171,7 @@ def clip_margins(config: dict) -> tuple:
 
 # 温湿度センサー設定の既定値 (detector/detector.py と同じ)。
 DEFAULT_SENSOR_INTERVAL_SECONDS = 60
-DEFAULT_SENSOR_LOW_TEMP = 21.9
+DEFAULT_SENSOR_LOW_TEMP = 20.0
 DEFAULT_SENSOR_HIGH_TEMP = 28.0
 DEFAULT_SENSOR_TEMP_OFFSET = 0.0
 

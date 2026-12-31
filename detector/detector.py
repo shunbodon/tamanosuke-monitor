@@ -477,8 +477,31 @@ def pick_digest_events(conn, start_iso, end_iso, count):
         return []
 
 
+def get_digest_base_url(config):
+    """朝まとめのイベントURLの台座を返す。
+
+    APP_BASE_URL があればそれを使い、無ければ view_url を使う。
+    どちらも末尾の / を除く。view_url には既定値があるため、
+    戻り値が空になることはない。
+    """
+    base = os.environ.get("APP_BASE_URL", "").strip().rstrip("/")
+    if base:
+        return base
+    view_url = get_view_url(config) or DEFAULT_VIEW_URL
+    return view_url.rstrip("/") or DEFAULT_VIEW_URL.rstrip("/")
+
+
 def format_digest_message(rows, view_url, app_base_url, date_label):
-    """朝まとめの通知文を作る。rows は (id, started_at, zone, score[, tags])。"""
+    """朝まとめの通知文を作る。rows は (id, started_at, zone, score[, tags])。
+
+    各おすすめにイベント詳細URL (/events/{id}) を付ける。
+    動画番号だけでは確認できないため文面の #id 表示はやめ、
+    時刻・ゾーン・経路とURLで案内する。
+    app_base_url が空でも view_url を台座にしてURLを付ける。
+    """
+    base = ((app_base_url or "").strip().rstrip("/")
+            or (view_url or "").rstrip("/")
+            or DEFAULT_VIEW_URL.rstrip("/"))
     lines = ["☀️ 昨晩のたまのすけまとめ ({})".format(date_label)]
     for row in rows:
         event_id, started_at, zone = row[0], row[1], row[2]
@@ -496,13 +519,8 @@ def format_digest_message(rows, view_url, app_base_url, date_label):
         if extra:
             suffix = "（→{}）".format("→".join(
                 ZONE_DISPLAY_NAMES.get(name, name) for name in extra))
-        lines.append("・{} {} #{}{}".format(
-            time_text, zone_ja, event_id, suffix))
-        if app_base_url:
-            lines.append("  {}/events/{}".format(app_base_url, event_id))
-    if not app_base_url:
-        lines.append("📺 視聴はこちら")
-        lines.append(view_url)
+        lines.append("・{} {}{}".format(time_text, zone_ja, suffix))
+        lines.append("  {}/events/{}".format(base, event_id))
     return "\n".join(lines)
 
 
@@ -564,7 +582,7 @@ def maybe_send_digest(conn, config, now):
             date_str))
         return False
     if rows:
-        app_base_url = os.environ.get("APP_BASE_URL", "").rstrip("/")
+        app_base_url = get_digest_base_url(config)
         text = format_digest_message(
             rows, get_view_url(config), app_base_url,
             (now_jst.date() - timedelta(days=1)).strftime("%m/%d"))

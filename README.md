@@ -8,6 +8,20 @@
 
 現行 stream6 は legacy として維持する。新規開発は v2 構成で行う。
 
+## 更新（2027-01-01 その2）
+
+- 朝まとめの各おすすめにイベント詳細URLを付ける。
+  動画番号だけでは確認できないため文面の `#id` 表示はやめ、
+  時刻・ゾーン・経路（通ったところ）とURLで案内する。
+  URLは `{base}/events/{id}` 形式。`base` は `.env` の
+  `APP_BASE_URL` があればそれ、無ければ `config.json` の
+  `view_url`（既定 `http://shunbopi:8000/`）を使うため、
+  既定では `http://shunbopi:8000/events/{id}` になる。
+  `APP_BASE_URL` を使う場合は `view_url` と同じホストにすること。
+- 通常通知の深夜抑制・朝まとめの重複防止・危険温度通知の
+  深夜例外は維持（判定ロジックの変更なし）。
+- Pi反映: `~/deploy.sh`。
+
 ## 更新（2027-01-01）
 
 - 危険温度の低温閾値を 21.9℃以下 → 20.0℃以下へ変更
@@ -285,9 +299,11 @@ ln -sf ~/tamanosuke-monitor/scripts/deploy.sh ~/deploy.sh
   書き込むのはお気に入り・削除操作と `/tune` のゾーン保存のみ）。
 - `/tune` で新ゾーンの矩形を実機映像に合わせて調整する
   （初期値は仮置き）。
-- 朝まとめの視聴リンクにイベント詳細URLを使う場合は `.env` に
-  `APP_BASE_URL=http://shunbopi:8000` を設定する（未設定なら
-  `view_url` のみ表示）。変更後は detector の再起動が必要。
+- 朝まとめは各おすすめにイベント詳細URL（`{base}/events/{id}`）を付ける。
+  `base` は `.env` の `APP_BASE_URL` があればそれ、無ければ
+  `config.json` の `view_url`（既定 `http://shunbopi:8000/`）。
+  `APP_BASE_URL` を使う場合は `view_url` と同じホストにすること。
+  変更後は detector の再起動が必要。
   危険温度通知の推移ページリンクにも同じ値を使う。
 
 ### 温湿度センサー（DHT11）の確認

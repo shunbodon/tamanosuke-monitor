@@ -165,8 +165,8 @@ def clip_margins(config: dict) -> tuple:
 
 # 温湿度センサー設定の既定値 (detector/detector.py と同じ)。
 DEFAULT_SENSOR_INTERVAL_SECONDS = 60
-DEFAULT_SENSOR_LOW_TEMP = 18.9
-DEFAULT_SENSOR_HIGH_TEMP = 28.0
+DEFAULT_SENSOR_LOW_TEMP = 20.4
+DEFAULT_SENSOR_HIGH_TEMP = 26.5
 DEFAULT_SENSOR_TEMP_OFFSET = 0.0
 
 # 履歴ページが1回に読む上限。60秒間隔の24時間分 (1440件) に余裕を持たせた。
@@ -206,7 +206,7 @@ def sensor_temp_offset(config: dict) -> float:
     """温度の補正値 (℃)。表示値は detector が記録済みの補正後温度。
 
     detector は生値 + この値 (config.json の sensor.temp_offset、
-    初期値 -3.0) を climate テーブルに記録する。Web UI は記録値を
+    初期値 -1.5) を climate テーブルに記録する。Web UI は記録値を
     そのまま表示し、ここでは適用済み補正値の表示用にだけ読む。
     キー欠損・不正なら 0.0 (補正なし扱い)。
     """

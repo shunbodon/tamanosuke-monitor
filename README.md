@@ -8,6 +8,18 @@
 
 現行 stream6 は legacy として維持する。新規開発は v2 構成で行う。
 
+## 更新（2026-12-31 その6）
+
+- 昼間色調整: `mediamtx.yml` の `rpiCameraAWBGains` を [1.0, 1.2] →
+  [0.95, 1.6] に変更。MediaMTX再起動後の実測でも白い床材の
+  青成分が赤の約0.8倍で黄色いため、Rを少し下げ・Bを上げる。
+  ゲイン固定のままなので夜間IR映像の安定は保たれる。
+  自動AWBには戻さない。戻し方: 該当行を削除すればAWB自動に、
+  [1.0, 1.2] に書き換えれば前の色味に戻る
+  （詳細は `mediamtx.yml` のコメント）。
+- Pi反映: pull後に `sudo systemctl restart tamanosuke-mediamtx` が必要。
+  `~/deploy.sh` は app/detector しか再起動しない。
+
 ## 更新（2026-12-31 その5）
 
 - 温度補正: `sensor.temp_offset`（初期値 -3.0℃）を追加。

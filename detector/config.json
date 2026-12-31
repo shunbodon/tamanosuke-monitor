@@ -25,7 +25,8 @@
   "merge_gap_seconds": 60,
   "thumbnail_retention_days": 7,
   "extreme_score_threshold": 0.3,
-  "view_url": "http://shunbopi:8889/cam/",
+  "view_url": "http://shunbopi:8000/",
+  "live_url": "http://shunbopi:8889/cam/",
   "record_dir": "~/tamanosuke-monitor/cam",
   "clip": {
     "pre_seconds": 10,
@@ -50,9 +51,9 @@
   "sensor": {
     "enabled": true,
     "interval_seconds": 60,
-    "low_temp": 20.4,
-    "high_temp": 26.5,
+    "low_temp": 21.9,
+    "high_temp": 28.0,
     "resend_hours": 3,
-    "temp_offset": -1.5
+    "temp_offset": 0.0
   }
 }

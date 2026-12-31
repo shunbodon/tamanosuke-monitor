@@ -36,7 +36,8 @@ LOCAL_ZONES_FILENAME = "zones.local.json"
 # 実測(たまのすけ最高0.04・電気/人0.4前後)に基づき 0.3 とする。
 DEFAULT_EXTREME_SCORE_THRESHOLD = 0.3
 # LINE通知文に載せる視聴リンクのデフォルト。config の view_url で変更可能。
-DEFAULT_VIEW_URL = "http://shunbopi:8889/cam/"
+# 映像単体ではなくメイン画面を開く (埋め込み映像自体は live_url のまま)。
+DEFAULT_VIEW_URL = "http://shunbopi:8000/"
 # ゾーン名の日本語表示(通知文用)。未知のゾーンは英語名のまま表示する。
 ZONE_DISPLAY_NAMES = {
     "whole": "お部屋",
@@ -72,17 +73,16 @@ DEFAULT_DIGEST_SEND_HOUR = 8
 DEFAULT_DIGEST_EVENING_HOUR = 20
 DEFAULT_DIGEST_COUNT = 3
 # 温湿度センサー (DHT11) の既定値。config の sensor で変更可能。
-# 安全側設定。低温: 20.4℃以下 (補正後) で通知、
-# 高温: 26.5℃以上 (補正後) で通知。
+# 安全側の生値基準を維持: 低温は 21.9℃以下・高温は 28.0℃以上で通知。
 # temp_offset はセンサー生値への補正 (補正後 = 生値 + offset)。
-# config.json の初期値は -1.5。実測では生値とケージ横温度計の差が
-# 約3℃の日と約0℃の日があり、補正1つでは両方に合わせられないため、
-# 中間の -1.5 にして閾値を安全側 (低温は生値21.9℃・高温は生値28.0℃で
-# 通知) に寄せ、早め通知を許容して遅れを防ぐ。
+# config.json の初期値は 0.0。朝の実測で補正前センサーとケージ横温度計の
+# 差がほぼ無くなったため補正を外し、閾値は生値基準のまま据え置いた
+# (補正後 = 生値なので判定も表示も同じ値で一貫する)。
+# 差が再び開いたら temp_offset に (温度計 - センサー生値) を設定し直す。
 # キーが無い旧設定では 0.0 (補正なし=従来通り) として動く。
 DEFAULT_SENSOR_INTERVAL_SECONDS = 60
-DEFAULT_SENSOR_LOW_TEMP = 20.4
-DEFAULT_SENSOR_HIGH_TEMP = 26.5
+DEFAULT_SENSOR_LOW_TEMP = 21.9
+DEFAULT_SENSOR_HIGH_TEMP = 28.0
 DEFAULT_SENSOR_RESEND_HOURS = 3
 DEFAULT_SENSOR_TEMP_OFFSET = 0.0
 # DHT11 保護・負荷軽減のための取得間隔の下限 (秒)。

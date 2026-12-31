@@ -30,7 +30,8 @@ ZONE_FILTER_ORDER = ["wheel", "house_entrance", "water", "food", "toilet",
 # 形式は {"zones": {name: [x, y, w, h], ...}} で、config.json の zones に上書き統合する。
 LOCAL_ZONES_FILENAME = "zones.local.json"
 
-DEFAULT_VIEW_URL = "http://shunbopi:8889/cam/"
+DEFAULT_VIEW_URL = "http://shunbopi:8000/"
+DEFAULT_LIVE_URL = "http://shunbopi:8889/cam/"
 DEFAULT_RTSP_URL = "rtsp://localhost:8554/cam"
 
 THUMBNAIL_SUFFIXES = {".jpg", ".jpeg", ".png"}
@@ -155,6 +156,11 @@ def view_url(config: dict) -> str:
     return config.get("view_url", DEFAULT_VIEW_URL)
 
 
+def live_url(config: dict) -> str:
+    """メイン画面に埋め込むライブ映像のURL。config の live_url で変更可能。"""
+    return config.get("live_url", DEFAULT_LIVE_URL)
+
+
 def clip_margins(config: dict) -> tuple:
     clip_cfg = config.get("clip", {})
     return (
@@ -165,8 +171,8 @@ def clip_margins(config: dict) -> tuple:
 
 # 温湿度センサー設定の既定値 (detector/detector.py と同じ)。
 DEFAULT_SENSOR_INTERVAL_SECONDS = 60
-DEFAULT_SENSOR_LOW_TEMP = 20.4
-DEFAULT_SENSOR_HIGH_TEMP = 26.5
+DEFAULT_SENSOR_LOW_TEMP = 21.9
+DEFAULT_SENSOR_HIGH_TEMP = 28.0
 DEFAULT_SENSOR_TEMP_OFFSET = 0.0
 
 # 履歴ページが1回に読む上限。60秒間隔の24時間分 (1440件) に余裕を持たせた。
@@ -206,7 +212,7 @@ def sensor_temp_offset(config: dict) -> float:
     """温度の補正値 (℃)。表示値は detector が記録済みの補正後温度。
 
     detector は生値 + この値 (config.json の sensor.temp_offset、
-    初期値 -1.5) を climate テーブルに記録する。Web UI は記録値を
+    初期値 0.0) を climate テーブルに記録する。Web UI は記録値を
     そのまま表示し、ここでは適用済み補正値の表示用にだけ読む。
     キー欠損・不正なら 0.0 (補正なし扱い)。
     """

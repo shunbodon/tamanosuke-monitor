@@ -48,6 +48,7 @@ from .store import (
     latest_climate,
     latest_thumbnail,
     list_events,
+    live_url,
     load_config,
     normalize_zone_filter,
     open_db,
@@ -406,7 +407,7 @@ def climate_panel_html(config: dict, climate) -> str:
 
 
 def home_html(config: dict, rows, total: int, climate=None) -> str:
-    live = view_url(config)
+    live = live_url(config)
     live_escaped = html.escape(live, quote=True)
     parts = [
         climate_panel_html(config, climate),
@@ -440,7 +441,7 @@ def index():
         return HTMLResponse(
             layout("メイン",
                    "<div class=\"notice error\">" + html.escape(err) + "</div>",
-                   "http://shunbopi:8889/cam/"),
+                   "http://shunbopi:8000/"),
             status_code=500,
         )
     try:
@@ -599,7 +600,7 @@ def climate():
         return HTMLResponse(
             layout("お部屋の温度",
                    "<div class=\"notice error\">" + html.escape(err) + "</div>",
-                   "http://shunbopi:8889/cam/"),
+                   "http://shunbopi:8000/"),
             status_code=500,
         )
     try:
@@ -793,7 +794,7 @@ def events(
         return HTMLResponse(
             layout("イベント一覧",
                    "<div class=\"notice error\">" + html.escape(err) + "</div>",
-                   "http://shunbopi:8889/cam/"),
+                   "http://shunbopi:8000/"),
             status_code=500,
         )
     try:
@@ -915,7 +916,7 @@ def event_detail(event_id: int):
         return HTMLResponse(
             layout("イベント詳細",
                    "<div class=\"notice error\">" + html.escape(err) + "</div>",
-                   "http://shunbopi:8889/cam/"),
+                   "http://shunbopi:8000/"),
             status_code=500,
         )
     try:
@@ -1417,7 +1418,7 @@ def tune():
         return HTMLResponse(
             layout("ゾーン調整",
                    "<div class=\"notice error\">" + html.escape(err) + "</div>",
-                   "http://shunbopi:8889/cam/"),
+                   "http://shunbopi:8000/"),
             status_code=500,
         )
     return tune_html(config)

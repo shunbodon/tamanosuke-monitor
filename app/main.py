@@ -58,6 +58,7 @@ from .store import (
     row_tags,
     save_zones,
     sensor_interval_seconds,
+    sensor_temp_offset,
     sensor_thresholds,
     set_favorite,
     thumbnail_media_type,
@@ -388,13 +389,18 @@ def climate_panel_html(config: dict, climate) -> str:
     stale_after = max(180, sensor_interval_seconds(config) * 3)
     if age is not None and age > stale_after:
         stale_note = "（更新が止まっています）"
+    offset_note = ""
+    offset = sensor_temp_offset(config)
+    if offset != 0:
+        offset_note = "（センサー補正 {:+.1f}℃適用済み）".format(offset)
     return (
         "<div class=\"climate\">🌡 お部屋の温度 "
         "<strong>{:.1f}℃</strong>{} "
         "<span class=\"climate-badge\">{}</span><br>".format(
             temp, html.escape(hum_text), badge)
-        + "<span class=\"climate-when\">{} 現在{}</span> ".format(
-            html.escape(when), html.escape(stale_note))
+        + "<span class=\"climate-when\">{} 現在{}{}</span> ".format(
+            html.escape(when), html.escape(stale_note),
+            html.escape(offset_note))
         + "<a href=\"/climate\">24時間の推移 →</a></div>"
     )
 

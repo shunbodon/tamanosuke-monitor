@@ -33,7 +33,8 @@ LOCAL_ZONES_FILENAME = "zones.local.json"
 # 明かりの変化(照明・IR-CUT・AWBの揺れ)とみなし、イベント記録・
 # サムネイル保存・LINE通知の対象外にする。背景モデルの再学習は行う。
 # config の extreme_score_threshold で変更可能。
-DEFAULT_EXTREME_SCORE_THRESHOLD = 0.8
+# 実測(たまのすけ最高0.04・電気/人0.4前後)に基づき 0.3 とする。
+DEFAULT_EXTREME_SCORE_THRESHOLD = 0.3
 # LINE通知文に載せる視聴リンクのデフォルト。config の view_url で変更可能。
 DEFAULT_VIEW_URL = "http://shunbopi:8889/cam/"
 # ゾーン名の日本語表示(通知文用)。未知のゾーンは英語名のまま表示する。
@@ -72,10 +73,14 @@ DEFAULT_DIGEST_EVENING_HOUR = 20
 DEFAULT_DIGEST_COUNT = 3
 # 温湿度センサー (DHT11) の既定値。config の sensor で変更可能。
 # 低温: 18.9℃以下 (18℃台) で通知、高温: 28.0℃以上で通知。
+# temp_offset はセンサー生値への補正 (補正後 = 生値 + offset)。
+# config.json の初期値は -3.0 (実測: ケージ横21.2℃に対しセンサー24.2℃)。
+# キーが無い旧設定では 0.0 (補正なし=従来通り) として動く。
 DEFAULT_SENSOR_INTERVAL_SECONDS = 60
 DEFAULT_SENSOR_LOW_TEMP = 18.9
 DEFAULT_SENSOR_HIGH_TEMP = 28.0
 DEFAULT_SENSOR_RESEND_HOURS = 3
+DEFAULT_SENSOR_TEMP_OFFSET = 0.0
 # DHT11 保護・負荷軽減のための取得間隔の下限 (秒)。
 SENSOR_MIN_INTERVAL_SECONDS = 10
 # 読み値の妥当性チェック用。DHT11 の公称 (0〜50℃/20〜90%) より広めに取り、
@@ -598,12 +603,18 @@ def get_sensor_config(config):
         resend_hours = DEFAULT_SENSOR_RESEND_HOURS
     if resend_hours <= 0:
         resend_hours = DEFAULT_SENSOR_RESEND_HOURS
+    try:
+        temp_offset = float(raw.get("temp_offset",
+                                    DEFAULT_SENSOR_TEMP_OFFSET))
+    except (TypeError, ValueError):
+        temp_offset = DEFAULT_SENSOR_TEMP_OFFSET
     return {
         "enabled": bool(raw.get("enabled", True)),
         "interval_seconds": max(SENSOR_MIN_INTERVAL_SECONDS, interval),
         "low_temp": low_temp,
         "high_temp": high_temp,
         "resend_hours": resend_hours,
+        "temp_offset": temp_offset,
     }
 
 
@@ -759,8 +770,9 @@ def format_climate_recover_message(temperature, humidity, view_url,
 def maybe_send_climate_alert(conn, config, temperature, humidity, now):
     """危険温度なら LINE 通知する。送信したら True。
 
+    temperature は補正後の温度 (生値 + sensor.temp_offset) を渡す。
     低温 (low_temp 以下)・高温 (high_temp 以上) を判定する。
-    活動検知の深夜抑制 (quiet_hours) の対象外で、深夜でも送る。
+    活動検知の深夜抑制 (quiet_hours) の対象外で、深夜0-8時でも送る。
     同じ警告は resend_hours の間は再送しない。正常域に戻ったら
     復帰通知を1回だけ送る。トークン未設定・送信失敗時は False。
     """
@@ -824,10 +836,13 @@ def maybe_send_climate_alert(conn, config, temperature, humidity, now):
 
 
 def poll_climate_sensor(conn, config, now):
-    """温湿度を1回取得して記録・通知する。(温度, 湿度) か None を返す。
+    """温湿度を1回取得して記録・通知する。(補正後温度, 湿度) か None を返す。
 
     センサー無効・読み取り失敗時は記録も通知もしない。
     読み取り失敗は warning を1行出すだけに留め、例外は出さない。
+    記録・危険温度判定・表示はすべて補正後の温度
+    (生値 + sensor.temp_offset) で一貫して行う。climate テーブルに
+    入るのも補正後の値。湿度に補正はかけない。
     """
     sensor_cfg = get_sensor_config(config)
     if not sensor_cfg["enabled"]:
@@ -845,10 +860,11 @@ def poll_climate_sensor(conn, config, now):
               " (wiring/dtoverlay/dht11 driver を確認してください)",
               file=sys.stderr)
         return None
-    temperature, humidity = reading
+    raw_temp, humidity = reading
+    temperature = raw_temp + sensor_cfg["temp_offset"]
     record_climate(conn, now.isoformat(), temperature, humidity)
     maybe_send_climate_alert(conn, config, temperature, humidity, now)
-    return reading
+    return temperature, humidity
 
 
 def extract_clip(record_dir, start, end, output_path, pre_seconds=10, post_seconds=10):

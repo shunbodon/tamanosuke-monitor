@@ -167,6 +167,7 @@ def clip_margins(config: dict) -> tuple:
 DEFAULT_SENSOR_INTERVAL_SECONDS = 60
 DEFAULT_SENSOR_LOW_TEMP = 18.9
 DEFAULT_SENSOR_HIGH_TEMP = 28.0
+DEFAULT_SENSOR_TEMP_OFFSET = 0.0
 
 # 履歴ページが1回に読む上限。60秒間隔の24時間分 (1440件) に余裕を持たせた。
 CLIMATE_HISTORY_LIMIT = 2000
@@ -199,6 +200,23 @@ def sensor_thresholds(config: dict) -> tuple:
     except (TypeError, ValueError):
         high = DEFAULT_SENSOR_HIGH_TEMP
     return low, high
+
+
+def sensor_temp_offset(config: dict) -> float:
+    """温度の補正値 (℃)。表示値は detector が記録済みの補正後温度。
+
+    detector は生値 + この値 (config.json の sensor.temp_offset、
+    初期値 -3.0) を climate テーブルに記録する。Web UI は記録値を
+    そのまま表示し、ここでは適用済み補正値の表示用にだけ読む。
+    キー欠損・不正なら 0.0 (補正なし扱い)。
+    """
+    raw = config.get("sensor", {})
+    if not isinstance(raw, dict):
+        return DEFAULT_SENSOR_TEMP_OFFSET
+    try:
+        return float(raw.get("temp_offset", DEFAULT_SENSOR_TEMP_OFFSET))
+    except (TypeError, ValueError):
+        return DEFAULT_SENSOR_TEMP_OFFSET
 
 
 def latest_climate(conn: sqlite3.Connection):

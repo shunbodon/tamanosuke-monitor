@@ -24,7 +24,7 @@
   "thumbnail_dir": "thumbnails",
   "merge_gap_seconds": 60,
   "thumbnail_retention_days": 7,
-  "extreme_score_threshold": 0.8,
+  "extreme_score_threshold": 0.3,
   "view_url": "http://shunbopi:8889/cam/",
   "record_dir": "~/tamanosuke-monitor/cam",
   "clip": {
@@ -52,6 +52,7 @@
     "interval_seconds": 60,
     "low_temp": 18.9,
     "high_temp": 28.0,
-    "resend_hours": 3
+    "resend_hours": 3,
+    "temp_offset": -3.0
   }
 }
